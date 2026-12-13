@@ -613,7 +613,7 @@ async def test_final_split_packet_confirm_sends_y_only_once() -> None:
     assert prompt == "<R1>"
     assert view == "user"
     assert s._send_raw.call_count == 1
-    s._send_raw.assert_called_once_with(b"Y\r\n")
+    s._send_raw.assert_called_once_with(b"Y\r")
 
 
 def test_final_non_prompt_brackets_and_expected_sysname_filtering() -> None:
@@ -892,9 +892,9 @@ async def test_final_wait_ready_stops_immediately_on_wrong_credentials() -> None
 
     def _capture_write(data: bytes) -> None:
         written.append(data)
-        if data == b"admin\r\n":
+        if data in (b"admin\r", b"admin\r\n"):
             reader.feed_data(b"\r\nPassword:")
-        elif data == b"wrongpass\r\n":
+        elif data in (b"wrongpass\r", b"wrongpass\r\n"):
             reader.feed_data(b"\r\nError: Wrong password.\r\nPassword:")
 
     writer.write.side_effect = _capture_write
@@ -915,7 +915,7 @@ async def test_final_wait_ready_stops_immediately_on_wrong_credentials() -> None
     assert res["ready"] is False
     assert res["state"] == "auth_required"
     assert "rejected" in res["error"].lower()
-    assert written == [b"admin\r\n", b"wrongpass\r\n"]
+    assert written == [b"admin\r", b"wrongpass\r"]
 
 
 

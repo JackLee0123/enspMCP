@@ -1,11 +1,12 @@
 """Huawei eNSP Model Context Protocol (MCP) Server (stdio transport).
 
-Exposes 27 tools, 5 resources, and 3 prompts across five core modules:
+Exposes 29 tools, 5 resources, and 4 prompts across five core modules:
 1. Environment, Discovery & Device Startup (`ensp_status`, `ensp_scan_devices`,
    `ensp_open_topology`, `ensp_list_examples`, `ensp_start_devices`,
    `ensp_stop_devices`, `ensp_wait_devices_ready`, `ensp_manage_aliases`)
-2. Topology & Startup Config (`ensp_load_topology`, `ensp_create_topology`, `ensp_modify_topology`,
-   `ensp_analyze_topology`, `ensp_read_startup_config`, `ensp_write_startup_config`)
+2. Topology, Exam Paper & Startup Config (`ensp_load_topology`, `ensp_extract_paper`,
+   `ensp_create_topology`, `ensp_modify_topology`, `ensp_analyze_topology`,
+   `ensp_read_startup_config`, `ensp_write_startup_config`, `ensp_parse_exam_result`)
 3. Live Device CLI Automation (`ensp_exec_command`, `ensp_push_config`, `ensp_batch_exec`,
    `ensp_save_config`, `ensp_get_running_config`, `ensp_manage_sessions`)
 4. Inspection, Ping & Config Diff (`ensp_inspect_device`, `ensp_ping_test`, `ensp_backup_configs`,
@@ -43,6 +44,7 @@ from ensp_mcp.device_lifecycle import (
 from ensp_mcp.discovery import (
     async_list_ensp_processes,
     find_ensp_home,
+    is_process_elevated,
     list_example_topologies,
     open_topology_in_ensp,
     scan_telnet_ports,
@@ -73,7 +75,9 @@ from ensp_mcp.topo_manager import (
     TopologyInfo,
     TopologyRegistry,
     create_topo_file,
+    extract_paper_file,
     modify_topo_file,
+    parse_exam_result_html,
     parse_topo_file,
     read_vrpcfg,
     write_vrpcfg,
@@ -268,9 +272,19 @@ async def ensp_status() -> dict[str, Any]:
         if registry.active
         else None
     )
+    elevated = is_process_elevated()
+    uipi_warning = (
+        "MCP server is running without Administrator elevation while eNSP is running. "
+        "Windows UAC/UIPI may block launching eNSP_Client.exe or posting WM_COMMAND Start/Stop; "
+        "Telnet CLI automation on ports 2000-2099 works normally without elevation."
+        if (elevated is False and len(ensp_procs) > 0)
+        else None
+    )
     return {
         "ensp_installed": home is not None,
         "ensp_home": str(home) if home else None,
+        "process_elevated": elevated,
+        "uipi_warning": uipi_warning,
         "running_processes": processes,
         "ensp_running": len(ensp_procs) > 0,
         "ensp_client_running": len(ensp_procs) > 0,
@@ -385,9 +399,17 @@ async def ensp_manage_aliases(
 
 
 @mcp.tool()
-async def ensp_open_topology(topo_path: str, load_into_registry: bool = True) -> dict[str, Any]:
-    """Open a `.topo` file in the local Huawei eNSP client (`eNSP_Client.exe`)."""
-    launch_info = open_topology_in_ensp(topo_path)
+async def ensp_open_topology(
+    topo_path: str,
+    load_into_registry: bool = True,
+    allow_uac_prompt: bool = False,
+) -> dict[str, Any]:
+    """Open a `.topo` file in the local Huawei eNSP client (`eNSP_Client.exe`).
+
+    Set `allow_uac_prompt=True` on Windows to trigger a standard UAC consent prompt when `eNSP_Client.exe`
+    requires Administrator elevation (`WinError 740`).
+    """
+    launch_info = open_topology_in_ensp(topo_path, allow_uac_prompt=allow_uac_prompt)
     topo_summary = None
     if load_into_registry:
         topo = registry.load(topo_path)
@@ -428,6 +450,7 @@ async def ensp_start_devices(
     host: str = "127.0.0.1",
     hwnd: int | None = None,
     auto_retry_hotkey: bool = True,
+    allow_uac_prompt: bool = False,
     username: str | None = None,
     password: str | None = None,
 ) -> dict[str, Any]:
@@ -447,7 +470,11 @@ async def ensp_start_devices(
     )
 
     # 2. Ensure exact target eNSP window is open and unambiguous BEFORE persisting active topology
-    win_info = await ensure_ensp_ready_window(topo_path=effective_topo, hwnd=hwnd)
+    win_info = await ensure_ensp_ready_window(
+        topo_path=effective_topo,
+        hwnd=hwnd,
+        allow_uac_prompt=allow_uac_prompt,
+    )
     target_win = win_info["window"]
     target_hwnd = target_win["hwnd"]
     target_pid = target_win.get("pid")
@@ -663,6 +690,38 @@ async def ensp_load_topology(topo_path: str) -> dict[str, Any]:
     topo = registry.load(topo_path)
     _persist_active_topo()
     return topo.model_dump()
+
+
+@mcp.tool()
+async def ensp_extract_paper(
+    paper_path: str,
+    output_dir: str | None = None,
+    strip_paper_lock: bool = True,
+    load_topology: bool = True,
+) -> dict[str, Any]:
+    """Unpack a Huawei eNSP `.paper` exam archive into `.topo`, `instruction.txt`, and `<GUID>/vrpcfg.zip`.
+
+    Also returns the decoded exam instructions, `<paper>` metadata, and pre-existing device startup configs
+    mapped by device name. When `load_topology=True` (default), automatically sets the extracted `.topo` as active.
+    """
+    info = extract_paper_file(
+        paper_path=paper_path,
+        output_dir=output_dir,
+        strip_paper_lock=strip_paper_lock,
+    )
+    if load_topology and info.get("topo_path"):
+        registry.load(info["topo_path"])
+        _persist_active_topo()
+        info["loaded_as_active"] = True
+    else:
+        info["loaded_as_active"] = False
+    return info
+
+
+@mcp.tool()
+async def ensp_parse_exam_result(result_html_path: str) -> dict[str, Any]:
+    """Parse a Huawei eNSP exam/contest grading report (`result.html`) into structured score & mismatch details."""
+    return parse_exam_result_html(result_html_path)
 
 
 @mcp.tool()
@@ -1555,6 +1614,25 @@ def ensp_lab_build(scenario: str) -> str:
         "3. 【启动设备】调用 `ensp_start_devices(topo_path=..., wait_ready=True)` 自动打开 eNSP、触发开启全部设备，并等待所有设备彻底跑完开机进度条进入 `<Huawei>` 就绪态。\n"
         "4. 【自动配命令】调用 `ensp_push_config` / `ensp_batch_exec` 下发 VRP 配置并 `ensp_save_config` 保存，再用 `ensp_inspect_device` 和 `ensp_ping_test` 验证连通性。\n"
         "5. 【输出逐行命令】全部跑通后，调用 `ensp_explain_commands(source='history')` 输出 0 基础逐行指令详解，帮助用户彻底看懂每一行配置！"
+    )
+
+
+@mcp.prompt()
+def ensp_exam_paper(paper_path: str) -> str:
+    """Guided workflow for solving Huawei eNSP `.paper` exam archives with auto-grader exact-match hygiene."""
+    return (
+        f"请使用 enspMCP 完整解答 Huawei eNSP 试卷：`{paper_path}`\n\n"
+        "推荐步骤：\n"
+        "1. 调用 `ensp_extract_paper(paper_path=..., load_topology=True)` 解包试卷，读取 `instruction_text`、初始 `vrpcfg.cfg` 与拓扑文件。\n"
+        "2. 调用 `ensp_analyze_topology` 核对物理连线、接口索引和画布 `<txttips>` 备注（若 `instruction.txt` 与拓扑连线有笔误，以拓扑连线与画布备注为准）。\n"
+        "3. 启动设备（若遇 Windows UAC `WinError 740`，提示用户在 eNSP 中手动打开 `.topo` 并点击启动全部设备，再调用 `ensp_wait_devices_ready`）。\n"
+        "4. 【自动阅卷机精确匹配规范】（eNSP 阅卷系统按配置层级树 `Equal : ...` 精确比对字符串）：\n"
+        "   - OSPF：除非题目明确指定 Router-ID，否则直接写 `ospf 1`，不要多写 `router-id x.x.x.x`（否则父视图名不匹配会连带整块扣分）；\n"
+        "   - BFD：除非题目要求绑定源 IP，否则直接写 `bfd <id> bind peer-ip <ip>`，避免多写 `source-ip` 导致视图头不匹配；\n"
+        "   - Trunk：题目写「允许通过vlan」而未限制具体 VLAN 时，优先使用 `port trunk allow-pass vlan all`；\n"
+        "   - DHCP 中继：双核心冗余场景下，可在两台核心交换机上同时指向双上行接口 IP；\n"
+        "   - 全部验证通过后务必对每台设备执行 `ensp_save_config` 保存配置。\n"
+        "5. 若用户提供阅卷报告 `result.html`，可调用 `ensp_parse_exam_result` 一键定位所有扣分项。"
     )
 
 

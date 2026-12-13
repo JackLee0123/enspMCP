@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import ctypes
 import io
 import os
 import re
@@ -119,8 +120,21 @@ def list_example_topologies(keyword: str = "", limit: int = 50) -> list[dict[str
     return results
 
 
-def open_topology_in_ensp(topo_path: str | Path) -> dict[str, Any]:
-    """Launch `eNSP_Client.exe` with the specified `.topo` file."""
+def is_process_elevated() -> bool | None:
+    """Return True if running elevated as Administrator on Windows, False if not, None on non-Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return None
+
+
+def open_topology_in_ensp(
+    topo_path: str | Path,
+    allow_uac_prompt: bool = False,
+) -> dict[str, Any]:
+    """Launch `eNSP_Client.exe` with the specified `.topo` file (handles Windows UAC WinError 740)."""
     path = Path(topo_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Topology file not found: {path}")
@@ -137,18 +151,51 @@ def open_topology_in_ensp(topo_path: str | Path) -> dict[str, Any]:
     if os.name == "nt":
         creation_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
 
-    proc = subprocess.Popen(
-        [str(client_exe), str(path)],
-        cwd=str(home),
-        creationflags=creation_flags,
-        close_fds=True,
-    )
-    return {
-        "launched": True,
-        "pid": proc.pid,
-        "client": str(client_exe),
-        "topology": str(path),
-    }
+    try:
+        proc = subprocess.Popen(
+            [str(client_exe), str(path)],
+            cwd=str(home),
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+        return {
+            "launched": True,
+            "pid": proc.pid,
+            "elevated_via_uac": False,
+            "client": str(client_exe),
+            "topology": str(path),
+        }
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 740:
+            if allow_uac_prompt:
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    str(client_exe),
+                    f'"{path}"',
+                    str(home),
+                    1,
+                )
+                if rc <= 32:
+                    raise PermissionError(
+                        f"Windows UAC launch of eNSP_Client.exe was cancelled or failed (ShellExecuteW rc={rc}). "
+                        "Open the topology in eNSP manually and click 'Start All Devices'; "
+                        "Telnet CLI automation (ports 2000-2099) will then work normally without elevation."
+                    ) from exc
+                return {
+                    "launched": True,
+                    "pid": None,
+                    "elevated_via_uac": True,
+                    "client": str(client_exe),
+                    "topology": str(path),
+                }
+            raise PermissionError(
+                "Launching eNSP_Client.exe requires Windows Administrator elevation (WinError 740). "
+                "Options: (1) pass `allow_uac_prompt=True` to trigger a standard Windows UAC prompt, "
+                "(2) run your MCP host as Administrator, or (3) open the `.topo` file manually in eNSP "
+                "and click 'Start All Devices' — Telnet CLI automation on ports 2000-2099 works without elevation."
+            ) from exc
+        raise
 
 
 async def _check_tcp_port(host: str, port: int, timeout: float) -> bool:

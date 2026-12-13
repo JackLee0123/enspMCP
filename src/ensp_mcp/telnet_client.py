@@ -65,7 +65,10 @@ FILENAME_PROMPT_RE = re.compile(
     r"Please input the file name\([^)]+\)\s*(?:\[[^\]]+\])?\s*:?\s*$",
     re.IGNORECASE,
 )
-PRESS_ENTER_RE = re.compile(r"Please Press ENTER|Press ENTER to get started", re.IGNORECASE)
+PRESS_ENTER_RE = re.compile(
+    r"Please Press ENTER|Press ENTER to get started|press any key to log on|console time out",
+    re.IGNORECASE,
+)
 USERNAME_RE = re.compile(r"(?:^|\n)\s*Username\s*:\s*$", re.IGNORECASE)
 PASSWORD_RE = re.compile(r"(?:^|\n)\s*Password\s*:\s*$", re.IGNORECASE)
 
@@ -281,6 +284,7 @@ class VRPTelnetSession:
     username: str | None = None
     password: str | None = None
     encoding: str = "utf-8"
+    line_ending: str = "\r"
     device_label: str = ""
     on_command: CommandAuditCallback | None = field(default=None, repr=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -514,6 +518,11 @@ class VRPTelnetSession:
                 return
 
             tail = ANSI_ESCAPE_RE.sub("", buf[-240:])
+            if MORE_RE.search(tail):
+                # Console was left paused in pagination from an earlier interrupted session
+                await self._send_raw(b"q")
+                buf = ""
+                continue
             if USERNAME_RE.search(tail):
                 if self.username is None or sent_user:
                     self._state = "auth_required"
@@ -521,7 +530,7 @@ class VRPTelnetSession:
                     raise VRPTelnetError(
                         f"Device {self.host}:{self.port} requires Username login credentials."
                     )
-                await self._send_raw((self.username + "\r\n").encode("utf-8"))
+                await self._send_raw((self.username + self.line_ending).encode("utf-8"))
                 sent_user = True
                 buf = ""
                 continue
@@ -532,16 +541,16 @@ class VRPTelnetSession:
                     raise VRPTelnetError(
                         f"Device {self.host}:{self.port} requires Password login credentials."
                     )
-                await self._send_raw((self.password + "\r\n").encode("utf-8"))
+                await self._send_raw((self.password + self.line_ending).encode("utf-8"))
                 sent_pass = True
                 buf = ""
                 continue
             if CONFIRM_RE.search(tail):
-                await self._send_raw(b"N\r\n")
+                await self._send_raw(("N" + self.line_ending).encode("utf-8"))
                 buf = ""
                 continue
             if PRESS_ENTER_RE.search(tail) or attempt < 4:
-                await self._send_raw(b"\r\n")
+                await self._send_raw(self.line_ending.encode("utf-8"))
 
         prompt, view = detect_prompt(buf)
         if prompt:
@@ -630,7 +639,7 @@ class VRPTelnetSession:
                 if m_fn:
                     filename_cursor = len(clean_buf)
                     confirm_cursor = len(clean_buf)
-                    await self._send_raw(b"\r\n")
+                    await self._send_raw(self.line_ending.encode("utf-8"))
                     continue
 
                 m_conf = CONFIRM_RE.search(clean_buf, confirm_cursor)
@@ -639,7 +648,7 @@ class VRPTelnetSession:
                     if line_start > confirm_answered_line_start:
                         confirm_answered_line_start = line_start
                         confirm_cursor = len(clean_buf)
-                        await self._send_raw((auto_confirm + "\r\n").encode("utf-8"))
+                        await self._send_raw((auto_confirm + self.line_ending).encode("utf-8"))
                         continue
                     confirm_cursor = len(clean_buf)
 
@@ -787,7 +796,7 @@ class VRPTelnetSession:
                 allowed_names.add(m_rename.group(1).strip())
 
         try:
-            await self._send_raw((cleaned_cmd + "\r\n").encode("utf-8"))
+            await self._send_raw((cleaned_cmd + self.line_ending).encode("utf-8"))
             raw, prompt, view, timed_out = await self._read_until_prompt(
                 timeout=timeout,
                 auto_confirm=auto_confirm,
@@ -922,6 +931,19 @@ class VRPTelnetSession:
                     device_label=device_label,
                 )
                 if not res.completed or self._last_view != "user":
+                    # Fallback: send Ctrl+Z directly in case a sub-view rejected or delayed `return`
+                    try:
+                        await self._send_raw(b"\x1a")
+                        _, p_z, v_z, to_z = await self._read_until_prompt(
+                            timeout=min(timeout, 4.0),
+                            handle_more=True,
+                            expected_sysname=self._known_sysname,
+                            allowed_sysnames={self._known_sysname} if self._known_sysname else None,
+                        )
+                        if not to_z and p_z and v_z == "user":
+                            return
+                    except Exception:
+                        pass
                     raise VRPTelnetError(
                         f"Failed to return to user-view (current prompt: '{self._last_prompt}')."
                     )
@@ -978,6 +1000,7 @@ class VRPTelnetSession:
         return_to_user_view: bool = True,
         command_timeout: float = 15.0,
         auto_confirm: str | None = None,
+        auto_recover_system_view: bool = True,
     ) -> ConfigPushResult:
         """Enter system-view, execute configuration lines sequentially, and save only if verified."""
         validated_confirm = validate_auto_confirm(auto_confirm)
@@ -994,13 +1017,16 @@ class VRPTelnetSession:
             errors: list[dict[str, object]] = []
             aborted = False
 
+            effective_cmds: list[tuple[int, str]] = []
             for idx, raw_cmd in enumerate(commands):
                 cmd = raw_cmd.strip()
                 if not cmd or cmd.startswith("#"):
                     continue
                 if idx == 0 and cmd.lower() in ("system-view", "sys"):
                     continue
+                effective_cmds.append((idx, cmd))
 
+            for pos, (idx, cmd) in enumerate(effective_cmds):
                 res = await self._execute_unlocked(
                     cmd,
                     timeout=command_timeout,
@@ -1036,6 +1062,26 @@ class VRPTelnetSession:
                     if stop_on_error:
                         aborted = True
                         break
+
+                # Guard against cascade failures when a prior sub-view command failed and a subsequent
+                # `quit` unexpectedly exited system-view back to user-view while config commands remain.
+                if (
+                    auto_recover_system_view
+                    and not stop_on_error
+                    and cmd.lower() in ("quit", "q")
+                    and self._last_view == "user"
+                    and pos + 1 < len(effective_cmds)
+                ):
+                    next_cmd_low = effective_cmds[pos + 1][1].lower()
+                    if not next_cmd_low.startswith(
+                        ("system-view", "sys", "return", "save", "display", "dis ", "ping", "tracert")
+                    ):
+                        await self._ensure_view_unlocked(
+                            "system",
+                            timeout=command_timeout,
+                            record_audit=False,
+                            device_label=eff_label,
+                        )
 
             if not aborted and (return_to_user_view or save):
                 await self._ensure_view_unlocked(

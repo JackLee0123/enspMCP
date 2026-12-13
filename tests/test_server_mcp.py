@@ -21,11 +21,13 @@ async def test_mcp_surface_registration() -> None:
         "ensp_wait_devices_ready",
         "ensp_manage_aliases",
         "ensp_load_topology",
+        "ensp_extract_paper",
         "ensp_create_topology",
         "ensp_modify_topology",
         "ensp_analyze_topology",
         "ensp_read_startup_config",
         "ensp_write_startup_config",
+        "ensp_parse_exam_result",
         "ensp_exec_command",
         "ensp_push_config",
         "ensp_batch_exec",
@@ -54,7 +56,12 @@ async def test_mcp_surface_registration() -> None:
 
     prompts = await server.mcp.list_prompts()
     prompt_names = {p.name for p in prompts}
-    assert {"ensp_lab_build", "ensp_ospf_troubleshoot", "ensp_network_audit"}.issubset(prompt_names)
+    assert {
+        "ensp_lab_build",
+        "ensp_exam_paper",
+        "ensp_ospf_troubleshoot",
+        "ensp_network_audit",
+    }.issubset(prompt_names)
 
 
 async def test_mcp_tools_end_to_end(tmp_path: Path) -> None:

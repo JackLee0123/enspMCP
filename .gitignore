@@ -22,7 +22,8 @@ htmlcov/
 *.db-shm
 *.db.corrupt.*
 
-# Local unrelated documents & OS metadata
+# Local unrelated documents, lab scratch & OS metadata
+labs/
 *.docx
 .DS_Store
 Thumbs.db

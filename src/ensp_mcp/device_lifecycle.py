@@ -28,6 +28,7 @@ from ensp_mcp.discovery import open_topology_in_ensp
 from ensp_mcp.telnet_client import (
     ANSI_ESCAPE_RE,
     CONFIRM_RE,
+    MORE_RE,
     PASSWORD_RE,
     PRESS_ENTER_RE,
     USERNAME_RE,
@@ -217,7 +218,18 @@ def post_ensp_wm_command(cmd_id: int, hwnd: int | None = None) -> dict[str, Any]
         )
 
     target_hwnd = target_win["hwnd"]
-    win32api.PostMessage(target_hwnd, WM_COMMAND, cmd_id, 0)
+    try:
+        win32api.PostMessage(target_hwnd, WM_COMMAND, cmd_id, 0)
+    except Exception as exc:
+        err_code = getattr(exc, "winerror", None) or (exc.args[0] if exc.args and isinstance(exc.args[0], int) else None)
+        if err_code == 5:
+            raise PermissionError(
+                "Windows UIPI blocked WM_COMMAND to eNSP_Client.exe (Access Denied / error 5): "
+                "eNSP_Client.exe is running elevated as Administrator while this MCP server is not. "
+                "Either run your MCP host as Administrator or click Start/Stop Devices in eNSP manually "
+                "(Telnet CLI automation on ports 2000-2099 still works without elevation)."
+            ) from exc
+        raise
     return {
         "method": "WM_COMMAND",
         "sent": True,
@@ -283,6 +295,7 @@ async def ensure_ensp_ready_window(
     hwnd: int | None = None,
     launch_timeout: float = 25.0,
     settle_seconds: float = 2.5,
+    allow_uac_prompt: bool = False,
 ) -> dict[str, Any]:
     """Ensure `eNSP_Client.exe` is running with the exact requested topology and return its HWND."""
     mains, dialogs = find_ensp_windows()
@@ -296,7 +309,7 @@ async def ensure_ensp_ready_window(
             raise RuntimeError(
                 "eNSP_Client.exe is not running. Pass `topo_path` (or load a topology first) so enspMCP can open it."
             )
-        launch_info = open_topology_in_ensp(resolved_topo)
+        launch_info = open_topology_in_ensp(resolved_topo, allow_uac_prompt=allow_uac_prompt)
         launched = True
         launched_pid = launch_info.get("pid")
 
@@ -484,6 +497,11 @@ async def wait_single_device_ready(
                 if stripped_lines:
                     last_snippet = stripped_lines[-1][:120]
 
+                if MORE_RE.search(clean_tail):
+                    await sess._send_raw(b"q")
+                    buf = ""
+                    continue
+
                 if USERNAME_RE.search(clean_tail):
                     if username is None or sent_user:
                         return {
@@ -502,7 +520,7 @@ async def wait_single_device_ready(
                                 else "Device requires Username credentials to finish boot login."
                             ),
                         }
-                    await sess._send_raw((username + "\r\n").encode("utf-8"))
+                    await sess._send_raw((username + sess.line_ending).encode("utf-8"))
                     sent_user = True
                     buf = ""
                     continue
@@ -525,24 +543,24 @@ async def wait_single_device_ready(
                                 else "Device requires Password credentials to finish boot login."
                             ),
                         }
-                    await sess._send_raw((password + "\r\n").encode("utf-8"))
+                    await sess._send_raw((password + sess.line_ending).encode("utf-8"))
                     sent_pass = True
                     buf = ""
                     continue
 
                 if CONFIRM_RE.search(clean_tail):
-                    await sess._send_raw(b"N\r\n")
+                    await sess._send_raw(("N" + sess.line_ending).encode("utf-8"))
                     buf = ""
                     continue
 
                 prompt, view = detect_prompt(clean_tail)
                 if prompt:
-                    # Active responsiveness check: send CRLF and REQUIRE a fresh prompt with matching sysname
+                    # Active responsiveness check: send CR and REQUIRE a fresh prompt with matching sysname
                     initial_sys = extract_sysname(prompt)
                     verified = False
                     verify_buf = ""
                     try:
-                        await sess._send_raw(b"\r\n")
+                        await sess._send_raw(sess.line_ending.encode("utf-8"))
                         v_deadline = min(deadline, time.monotonic() + 2.5)
                         while time.monotonic() < v_deadline:
                             v_chunk = await sess._read_chunk(
@@ -577,7 +595,7 @@ async def wait_single_device_ready(
 
                 now = time.monotonic()
                 idle_since_rx = now - last_rx_time
-                # Wake console if asked to press enter OR if output has gone silent (even after `####`)
+                # Wake console if asked to press enter/key OR if output has gone silent (even after `####`)
                 if (
                     PRESS_ENTER_RE.search(clean_tail)
                     or idle_since_rx >= poll_interval
@@ -586,7 +604,7 @@ async def wait_single_device_ready(
                     if now - last_nudge_time >= min(poll_interval, 0.8):
                         last_nudge_time = now
                         try:
-                            await sess._send_raw(b"\r\n")
+                            await sess._send_raw(sess.line_ending.encode("utf-8"))
                         except Exception:
                             await sess._close_unlocked()
 

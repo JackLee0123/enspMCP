@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import math
 import re
+import struct
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -734,6 +736,14 @@ def _decode_topo_xml_with_meta(raw_bytes: bytes) -> tuple[str, str, bytes]:
             header = text[: end_decl + 2]
             header_fixed = XML_ENCODING_RE.sub('encoding="utf-8"', header, count=1)
             text = header_fixed + text[end_decl + 2 :]
+
+    # Huawei eNSP `.paper` exam topologies append a sibling `<paper>...</paper>` block after `</topo>`,
+    # which causes strict XML parsers (`ElementTree`) to fail with "junk after document element".
+    m_close = re.search(r"</topo\s*>", text, re.IGNORECASE)
+    if m_close:
+        trailing = text[m_close.end() :].strip()
+        if trailing.lower().startswith("<paper"):
+            text = text[: m_close.end()]
     return text, encoding, bom
 
 
@@ -933,6 +943,11 @@ def parse_topo_file(topo_path: str | Path) -> TopologyInfo:
     path = Path(topo_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Topology file not found: {path}")
+    if path.suffix.lower() == ".paper":
+        raise ValueError(
+            f"'{path.name}' is a Huawei eNSP `.paper` exam archive, not a plain `.topo` XML file. "
+            "Call `ensp_extract_paper` first to unpack its `.topo`, `instruction.txt`, and `vrpcfg.zip` files."
+        )
 
     xml_text = _decode_topo_xml(path.read_bytes())
     root = ET.fromstring(xml_text)
@@ -1624,6 +1639,266 @@ def write_vrpcfg(topo_path: str | Path, device_ref: str, config_content: str) ->
         "model": dev.model,
         "zip_path": str(zip_path),
         "bytes_written": zip_path.stat().st_size,
+    }
+
+
+PAPER_ENTRY_SIZE = 304  # 4B payload_size + 40B guid + 260B MAX_PATH filename
+MAX_PAPER_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+
+
+def _decode_chinese_text(raw: bytes) -> str:
+    """Decode Huawei eNSP text payloads (UTF-8 BOM / UTF-8 / GB18030 fallback)."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def _validate_safe_archive_segment(segment: str, field_name: str) -> str:
+    """Reject path traversal or nested paths in binary archive headers."""
+    clean = segment.strip()
+    if not clean:
+        return ""
+    if (
+        "/" in clean
+        or "\\" in clean
+        or ".." in clean
+        or ":" in clean
+        or Path(clean).is_absolute()
+    ):
+        raise ValueError(f"Unsafe archive {field_name} segment rejected: {segment!r}")
+    return clean
+
+
+def _extract_paper_xml_metadata(raw_topo_bytes: bytes) -> tuple[dict[str, str], bytes]:
+    """Parse optional trailing `<paper>...</paper>` block from `.topo` bytes and return `(meta, stripped_bytes)`."""
+    meta: dict[str, str] = {}
+    text, encoding, bom = _decode_topo_xml_with_meta(raw_topo_bytes)
+    # Inspect original decoded text before `<paper>` stripping
+    if raw_topo_bytes.startswith(b"\xff\xfe"):
+        orig_text = raw_topo_bytes[2:].decode("utf-16-le", errors="replace")
+    elif raw_topo_bytes.startswith(b"\xfe\xff"):
+        orig_text = raw_topo_bytes[2:].decode("utf-16-be", errors="replace")
+    elif raw_topo_bytes.startswith(b"\xef\xbb\xbf"):
+        orig_text = raw_topo_bytes[3:].decode("utf-8", errors="replace")
+    else:
+        orig_text = _decode_chinese_text(raw_topo_bytes)
+
+    m_close = re.search(r"</topo\s*>", orig_text, re.IGNORECASE)
+    if not m_close:
+        return meta, raw_topo_bytes
+
+    trailing = orig_text[m_close.end() :].strip()
+    if not trailing.lower().startswith("<paper"):
+        return meta, raw_topo_bytes
+
+    try:
+        paper_root = ET.fromstring(trailing)
+        for child in paper_root:
+            meta[child.tag] = (child.text or "").strip()
+    except ET.ParseError:
+        meta["raw"] = trailing
+
+    stripped_text = orig_text[: m_close.end()] + "\r\n"
+    stripped_bytes = bom + stripped_text.encode(encoding, errors="replace")
+    return meta, stripped_bytes
+
+
+def extract_paper_file(
+    paper_path: str | Path,
+    output_dir: str | Path | None = None,
+    strip_paper_lock: bool = True,
+) -> dict[str, Any]:
+    """Unpack a Huawei eNSP `.paper` exam archive into a runnable `.topo` directory.
+
+    Extracts `instruction.txt`, the `.topo` file (optionally stripping the trailing `<paper>` lock block),
+    and every `<GUID>/vrpcfg.cfg` (automatically creating `<GUID>/vrpcfg.zip` so eNSP loads initial configs).
+    """
+    src = Path(paper_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"eNSP .paper file not found: {src}")
+
+    data = src.read_bytes()
+    if len(data) < 8 or len(data) > MAX_PAPER_BYTES:
+        raise ValueError(f"Invalid .paper file size ({len(data)} bytes): {src}")
+
+    entry_count, version = struct.unpack_from("<II", data, 0)
+    header_end = 8 + entry_count * PAPER_ENTRY_SIZE
+    if entry_count == 0 or entry_count > 2048 or header_end > len(data):
+        raise ValueError(
+            f"Unrecognized or corrupt eNSP .paper header (count={entry_count}, version={version}, size={len(data)})."
+        )
+
+    entries: list[tuple[int, str, str]] = []
+    offset = 8
+    for _ in range(entry_count):
+        size = struct.unpack_from("<I", data, offset)[0]
+        guid_raw = data[offset + 4 : offset + 44].split(b"\x00", 1)[0]
+        name_raw = data[offset + 44 : offset + PAPER_ENTRY_SIZE].split(b"\x00", 1)[0]
+        guid = _validate_safe_archive_segment(_decode_chinese_text(guid_raw), "guid")
+        name = _validate_safe_archive_segment(_decode_chinese_text(name_raw), "filename")
+        if not name:
+            raise ValueError("Corrupt .paper archive: encountered entry with empty filename.")
+        entries.append((size, guid, name))
+        offset += PAPER_ENTRY_SIZE
+
+    total_payload = sum(e[0] for e in entries)
+    if header_end + total_payload != len(data):
+        raise ValueError(
+            f"Corrupt .paper archive size mismatch: header({header_end}) + payloads({total_payload}) != file({len(data)})."
+        )
+
+    dest = (
+        Path(output_dir).expanduser().resolve()
+        if output_dir
+        else (src.parent / f"{src.stem}_extracted").resolve()
+    )
+    dest.mkdir(parents=True, exist_ok=True)
+
+    topo_path: Path | None = None
+    instruction_path: Path | None = None
+    instruction_text: str | None = None
+    paper_metadata: dict[str, str] = {}
+    extracted_files: list[str] = []
+    cfg_by_guid: dict[str, str] = {}
+
+    pos = header_end
+    for size, guid, name in entries:
+        payload = data[pos : pos + size]
+        pos += size
+        if guid:
+            target_dir = dest / guid
+            target_dir.mkdir(parents=True, exist_ok=True)
+            out_file = target_dir / name
+            _atomic_write_bytes(out_file, payload)
+            extracted_files.append(str(out_file))
+            if name.lower() == "vrpcfg.cfg":
+                cfg_by_guid[guid.lower()] = _decode_chinese_text(payload)
+                zip_out = target_dir / "vrpcfg.zip"
+                with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("vrpcfg.cfg", payload)
+                extracted_files.append(str(zip_out))
+        else:
+            out_file = dest / name
+            if name.lower().endswith(".topo"):
+                paper_metadata, stripped_bytes = _extract_paper_xml_metadata(payload)
+                _atomic_write_bytes(out_file, stripped_bytes if strip_paper_lock else payload)
+                topo_path = out_file
+            else:
+                _atomic_write_bytes(out_file, payload)
+                if name.lower() == "instruction.txt":
+                    instruction_path = out_file
+                    instruction_text = _decode_chinese_text(payload)
+            extracted_files.append(str(out_file))
+
+    initial_configs: dict[str, str] = {}
+    parsed_topo: TopologyInfo | None = None
+    if topo_path is not None:
+        parsed_topo = parse_topo_file(topo_path)
+        for dev in parsed_topo.devices:
+            cfg = cfg_by_guid.get(dev.id.lower())
+            if cfg is not None:
+                initial_configs[dev.name] = cfg
+
+    return {
+        "paper_path": str(src),
+        "version": version,
+        "entry_count": entry_count,
+        "output_dir": str(dest),
+        "topo_path": str(topo_path) if topo_path else None,
+        "instruction_path": str(instruction_path) if instruction_path else None,
+        "instruction_text": instruction_text,
+        "paper_metadata": paper_metadata,
+        "strip_paper_lock": strip_paper_lock,
+        "device_count": len(parsed_topo.devices) if parsed_topo else 0,
+        "link_count": len(parsed_topo.links) if parsed_topo else 0,
+        "initial_configs": initial_configs,
+        "extracted_files": extracted_files,
+    }
+
+
+def parse_exam_result_html(result_html_path: str | Path) -> dict[str, Any]:
+    """Parse Huawei eNSP Contest/Exam grading report (`result.html`) into structured score diagnostics."""
+    path = Path(result_html_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Exam result HTML not found: {path}")
+
+    raw_text = _decode_chinese_text(path.read_bytes())
+
+    def _clean_cell(cell_html: str) -> list[str]:
+        s = re.sub(r"<br\s*/?>", " | ", cell_html, flags=re.IGNORECASE)
+        s = re.sub(r"</?ul[^>]*>", "", s, flags=re.IGNORECASE)
+        items = re.findall(r"<li[^>]*>(.*?)</li>", s, flags=re.IGNORECASE | re.DOTALL)
+        if not items:
+            plain = html_lib.unescape(re.sub(r"<[^>]+>", "", s)).strip()
+            return [plain] if plain else []
+        cleaned: list[str] = []
+        for item in items:
+            txt = html_lib.unescape(re.sub(r"<[^>]+>", "", item)).strip()
+            if txt:
+                cleaned.append(txt)
+        return cleaned
+
+    m_cand = re.search(r"考生ID:\s*([^&\s<]+)", raw_text)
+    m_ans = re.search(r"答案文件名:\s*([^<\r\n]+)", raw_text)
+
+    rows = re.findall(r'<tr\s+bgcolor="([^"]+)"[^>]*>(.*?)</tr>', raw_text, flags=re.IGNORECASE | re.DOTALL)
+    total_got = 0
+    total_full = 0
+    passed_count = 0
+    failed_count = 0
+    deducted_items: list[dict[str, Any]] = []
+    by_device: dict[str, list[dict[str, Any]]] = {}
+
+    for _bgcolor, body in rows:
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", body, flags=re.IGNORECASE | re.DOTALL)
+        if len(tds) < 4:
+            continue
+        m_val = re.search(r'VALUE="([^"]+)"', tds[2], flags=re.IGNORECASE)
+        full_str = re.sub(r"<[^>]+>", "", tds[3]).strip()
+        if not full_str.isdigit():
+            continue
+        full_pts = int(full_str)
+        got_pts = int(m_val.group(1)) if (m_val and m_val.group(1).isdigit()) else 0
+        if full_pts == 0:
+            continue
+
+        total_got += got_pts
+        total_full += full_pts
+        if got_pts >= full_pts:
+            passed_count += 1
+        else:
+            failed_count += 1
+            cand_parts = _clean_cell(tds[0])
+            std_parts = _clean_cell(tds[1])
+            device_name = (std_parts[0] if std_parts else (cand_parts[0] if cand_parts else "Unknown"))
+            item = {
+                "device": device_name,
+                "got": got_pts,
+                "full": full_pts,
+                "lost": full_pts - got_pts,
+                "candidate_path": " > ".join(cand_parts),
+                "standard_path": " > ".join(std_parts),
+            }
+            deducted_items.append(item)
+            by_device.setdefault(device_name, []).append(item)
+
+    return {
+        "result_path": str(path),
+        "candidate_id": m_cand.group(1).strip() if m_cand else None,
+        "answer_file": html_lib.unescape(m_ans.group(1)).strip() if m_ans else None,
+        "score": total_got,
+        "max_score": total_full,
+        "lost_score": total_full - total_got,
+        "passed_items": passed_count,
+        "failed_items": failed_count,
+        "deducted_by_device_summary": {
+            dev: {"count": len(items), "lost_score": sum(i["lost"] for i in items)}
+            for dev, items in by_device.items()
+        },
+        "deducted_items": deducted_items,
     }
 
 
