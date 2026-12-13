@@ -1,0 +1,29 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Test & tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local runtime state & databases
+.ensp_mcp/
+.ensp_mcp_state/
+*.db
+*.db-wal
+*.db-shm
+*.db.corrupt.*
+
+# Local unrelated documents & OS metadata
+*.docx
+.DS_Store
+Thumbs.db
+desktop.ini
