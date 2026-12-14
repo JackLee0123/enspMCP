@@ -1,6 +1,6 @@
 [project]
 name = "ensp-mcp"
-version = "0.1.0"
+version = "0.0.1"
 description = "Huawei eNSP Model Context Protocol (MCP) server for CLI automation, .topo management, device discovery, and network troubleshooting."
 readme = "README.md"
 requires-python = ">=3.11"

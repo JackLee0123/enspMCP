@@ -153,11 +153,12 @@ def infer_network_hierarchy(topo: TopologyInfo) -> dict[str, Any]:
             d.id for d in topo.devices if d.model in EDGE_CLOUD_MODELS
         }
         sw_clusters = _cluster_1d([sw.cy for sw in switches], threshold=95.0)
+        cluster_means = [sum(c) / len(c) for c in sw_clusters]
         band_of: dict[str, int] = {}
         for sw in switches:
             band_of[sw.id] = min(
                 range(len(sw_clusters)),
-                key=lambda idx: abs(sw.cy - (sum(sw_clusters[idx]) / len(sw_clusters[idx]))),
+                key=lambda idx: abs(sw.cy - cluster_means[idx]),
             )
         num_bands = len(sw_clusters)
 

@@ -228,9 +228,7 @@ EXPANSION_CARD_GROUP_COUNTS: dict[str, int] = {
 NON_CLI_MODELS = {
     "PC", "Server", "Cloud", "Hub", "FRSW", "STA", "Cellphone", "Laptop", "MCS", "Client"
 }
-ONE_BASED_MODELS = {
-    "S5700", "S3700", "AC6005", "AC6605", "PC", "Server", "STA", "Cellphone", "Laptop", "Cloud"
-}
+ONE_BASED_MODELS = {m for m, tpl in DEVICE_TEMPLATES.items() if tpl.get("one_based")}
 TERMINAL_EDITABLE_MODELS = {"PC", "Server", "STA", "Cellphone", "Laptop"}
 
 DEVICE_ROLE_MAP: dict[str, str] = {
@@ -513,7 +511,6 @@ def _update_terminal_settings_in_place(
     # Detect actual flag family on Laptop/PC/Server/STA
     use_pc = (model == "PC") or ("-simpc_" in existing_settings)
     use_server = (model == "Server") or ("-ipaddr" in existing_settings)
-    use_sta = (not use_pc and not use_server)
 
     updated = existing_settings
     if use_pc:
@@ -696,8 +693,8 @@ def resolve_interface_index(
     )
 
 
-def _decode_topo_xml_with_meta(raw_bytes: bytes) -> tuple[str, str, bytes]:
-    """Decode raw `.topo` bytes cleanly and return `(et_ready_xml, encoding_name, bom_bytes)`."""
+def _decode_raw_topo_text(raw_bytes: bytes) -> tuple[str, str, bytes]:
+    """Decode raw `.topo` bytes preserving original encoding/BOM metadata (without mutating XML text)."""
     encoding = "utf-8"
     bom = b""
 
@@ -729,6 +726,13 @@ def _decode_topo_xml_with_meta(raw_bytes: bytes) -> tuple[str, str, bytes]:
                 encoding = "gb18030"
             except UnicodeDecodeError as exc:
                 raise ValueError(f"Unable to decode .topo XML without data loss: {exc}") from exc
+
+    return text, encoding, bom
+
+
+def _decode_topo_xml_with_meta(raw_bytes: bytes) -> tuple[str, str, bytes]:
+    """Decode raw `.topo` bytes cleanly and return `(et_ready_xml, encoding_name, bom_bytes)`."""
+    text, encoding, bom = _decode_raw_topo_text(raw_bytes)
 
     if text.lstrip().startswith("<?xml"):
         end_decl = text.find("?>")
@@ -1121,33 +1125,30 @@ def _write_vrpcfg_raw(topo_path: Path, dev_id: str, config_content: str) -> Path
     return zip_path
 
 
-def create_topo_file(
-    output_path: str | Path,
-    devices: list[dict[str, Any]],
-    links: list[dict[str, Any]] | None = None,
-    txttips: list[dict[str, Any]] | None = None,
-    layout: str = "grid",
-    start_com_port: int = 2000,
-) -> TopologyInfo:
-    """Create a validated Huawei eNSP `.topo` file atomically (with optional `vrpcfg.zip` configs)."""
-    path = Path(output_path).expanduser().resolve()
-    if path.suffix.lower() != ".topo":
-        path = path.with_suffix(".topo")
-
-    coords = _compute_layout_coords(len(devices), layout=layout)
-
-    # Pass 1: Pre-validate all explicit device names (case-insensitive), UUIDs, and explicit COM ports
-    seen_names_lower: set[str] = set()
-    seen_ids_upper: set[str] = set()
-    used_ports: set[int] = set()
+def _validate_and_reserve_device_specs(
+    specs: list[dict[str, Any]],
+    seen_names_lower: set[str],
+    seen_ids_upper: set[str],
+    used_ports: set[int],
+    *,
+    is_modify: bool = False,
+) -> list[str]:
+    """Pre-validate device names, UUIDs, and explicit COM ports in memory before building elements."""
     prepped_ids: list[str] = []
-
-    for spec in devices:
+    for spec in specs:
         name = str(spec.get("name", "")).strip()
         if not name:
-            raise ValueError("Each device must have a non-empty 'name'.")
+            raise ValueError(
+                "Added device must have a non-empty 'name'."
+                if is_modify
+                else "Each device must have a non-empty 'name'."
+            )
         if name.lower() in seen_names_lower:
-            raise ValueError(f"Duplicate device name (case-insensitive): '{name}'")
+            raise ValueError(
+                f"Device '{name}' already exists in topology."
+                if is_modify
+                else f"Duplicate device name (case-insensitive): '{name}'"
+            )
         seen_names_lower.add(name.lower())
 
         dev_id = str(spec.get("id") or uuid.uuid4()).strip().upper()
@@ -1164,79 +1165,79 @@ def create_topo_file(
                 if p in used_ports:
                     raise ValueError(f"Duplicate explicit com_port {p} on device '{name}'.")
                 used_ports.add(p)
+    return prepped_ids
 
-    # Pass 2: Build DeviceInfo objects (reserving explicit ports first)
-    if start_com_port < 1 or start_com_port > 65535:
-        raise ValueError(f"Invalid start_com_port: {start_com_port} (must be 1..65535).")
-    next_port = start_com_port
-    built_devices: list[DeviceInfo] = []
-    dev_by_name_lower: dict[str, DeviceInfo] = {}
-    startup_configs: list[tuple[str, str]] = []
 
-    for idx, spec in enumerate(devices):
-        name = str(spec["name"]).strip()
-        model = str(spec.get("model", "AR1220")).strip()
-        tpl = DEVICE_TEMPLATES.get(model, DEVICE_TEMPLATES["AR1220"])
-        is_cli = tpl["cli"] and model not in NON_CLI_MODELS
-        dev_id = prepped_ids[idx]
+def _build_device_info_from_spec(
+    spec: dict[str, Any],
+    dev_id: str,
+    default_cx: float,
+    default_cy: float,
+    used_ports: set[int],
+    next_port: int,
+) -> tuple[DeviceInfo, int]:
+    """Build a `DeviceInfo` from a user spec dict and return `(device_info, updated_next_port)`."""
+    name = str(spec["name"]).strip()
+    model = str(spec.get("model", "AR1220")).strip()
+    tpl = DEVICE_TEMPLATES.get(model, DEVICE_TEMPLATES["AR1220"])
+    is_cli = tpl["cli"] and model not in NON_CLI_MODELS
 
-        if "com_port" in spec and spec["com_port"] is not None:
-            com_port = int(spec["com_port"])
-        elif is_cli:
-            while next_port in used_ports:
-                next_port += 1
-            if next_port > 65535:
-                raise ValueError(
-                    f"Auto-assigned com_port overflow (>65535) for device '{name}'. "
-                    "Specify a lower start_com_port or explicit com_port."
-                )
-            com_port = next_port
-            used_ports.add(com_port)
+    if "com_port" in spec and spec["com_port"] is not None:
+        com_port = int(spec["com_port"])
+    elif is_cli:
+        while next_port in used_ports:
             next_port += 1
-        else:
-            com_port = 0
+        if next_port > 65535:
+            raise ValueError(
+                f"Auto-assigned com_port overflow (>65535) for device '{name}'. "
+                "Specify a lower start_com_port or explicit com_port."
+            )
+        com_port = next_port
+        used_ports.add(com_port)
+        next_port += 1
+    else:
+        com_port = 0
 
-        cx = float(spec.get("cx", coords[idx][0]))
-        cy = float(spec.get("cy", coords[idx][1]))
-        settings = _build_device_settings(model, name, dev_id, spec)
+    cx = float(spec.get("cx", default_cx))
+    cy = float(spec.get("cy", default_cy))
+    settings = _build_device_settings(model, name, dev_id, spec)
 
-        iface_groups = [InterfaceGroup(**g) for g in tpl["interfaces"]]
-        if spec.get("add_serial"):
-            iface_groups.append(InterfaceGroup(sztype="Serial", interfacename="Serial", count=2))
+    iface_groups = [InterfaceGroup(**g) for g in tpl["interfaces"]]
+    if spec.get("add_serial"):
+        iface_groups.append(InterfaceGroup(sztype="Serial", interfacename="Serial", count=2))
+    slots = [SlotSpec(number="slot17", is_main_board=True, interfaces=iface_groups)]
+    if spec.get("add_serial"):
+        slots.append(SlotSpec(number=None, is_main_board=False, slot_id="1", slot_type="521"))
 
-        slots = [SlotSpec(number="slot17", is_main_board=True, interfaces=iface_groups)]
-        if spec.get("add_serial"):
-            slots.append(SlotSpec(number=None, is_main_board=False, slot_id="1", slot_type="521"))
+    dev_info = DeviceInfo(
+        id=dev_id,
+        name=name,
+        model=model,
+        role=classify_device_role(model),
+        com_port=com_port,
+        bootmode=int(spec.get("bootmode", tpl["bootmode"])),
+        cx=cx,
+        cy=cy,
+        settings=settings,
+        pc_settings=parse_pc_settings(settings),
+        server_settings=parse_server_settings(settings),
+        sta_settings=parse_sta_settings(settings),
+        ap_settings=parse_ap_settings(model, settings),
+        slots=slots,
+        interfaces=expand_interfaces(model, slots),
+        has_vrpcfg=bool(spec.get("startup_config")),
+    )
+    return dev_info, next_port
 
-        expanded = expand_interfaces(model, slots)
-        dev_info = DeviceInfo(
-            id=dev_id,
-            name=name,
-            model=model,
-            role=classify_device_role(model),
-            com_port=com_port,
-            bootmode=int(spec.get("bootmode", tpl["bootmode"])),
-            cx=cx,
-            cy=cy,
-            settings=settings,
-            pc_settings=parse_pc_settings(settings),
-            server_settings=parse_server_settings(settings),
-            sta_settings=parse_sta_settings(settings),
-            ap_settings=parse_ap_settings(model, settings),
-            slots=slots,
-            interfaces=expanded,
-            has_vrpcfg=bool(spec.get("startup_config")),
-        )
-        built_devices.append(dev_info)
-        dev_by_name_lower[name.lower()] = dev_info
 
-        if spec.get("startup_config"):
-            startup_configs.append((dev_id, str(spec["startup_config"])))
-
-    # Pass 3: Strictly validate & resolve all links in memory before writing anything
-    used_ports_per_dev: dict[str, set[int]] = {d.id: set() for d in built_devices}
-    built_links: list[LinkInfo] = []
-    for link_spec in links or []:
+def _build_validated_links(
+    link_specs: list[dict[str, Any]],
+    dev_by_name_lower: dict[str, DeviceInfo],
+    used_ports_per_dev: dict[str, set[int]],
+) -> list[tuple[DeviceInfo, DeviceInfo, LinkInfo]]:
+    """Validate and resolve a list of link specs into `(src_dev, dst_dev, LinkInfo)` triples."""
+    built: list[tuple[DeviceInfo, DeviceInfo, LinkInfo]] = []
+    for link_spec in link_specs:
         src_name = str(link_spec["src"]).strip()
         dst_name = str(link_spec["dst"]).strip()
         src_dev = dev_by_name_lower.get(src_name.lower())
@@ -1255,27 +1256,73 @@ def create_topo_file(
         )
         used_ports_per_dev[dst_dev.id].add(dst_idx)
 
-        line_name = str(link_spec.get("line_name", "")).strip()
-        if not line_name:
-            line_name = (
-                "Serial"
-                if "serial" in src_iface.lower() or "serial" in dst_iface.lower()
-                else "Copper"
-            )
-
-        built_links.append(
-            LinkInfo(
-                src_device_id=src_dev.id,
-                src_device_name=src_dev.name,
-                src_index=src_idx,
-                src_interface=src_iface,
-                dest_device_id=dst_dev.id,
-                dest_device_name=dst_dev.name,
-                dest_index=dst_idx,
-                dest_interface=dst_iface,
-                line_name=line_name,
-            )
+        line_name = str(link_spec.get("line_name", "")).strip() or (
+            "Serial"
+            if "serial" in src_iface.lower() or "serial" in dst_iface.lower()
+            else "Copper"
         )
+        ln_info = LinkInfo(
+            src_device_id=src_dev.id,
+            src_device_name=src_dev.name,
+            src_index=src_idx,
+            src_interface=src_iface,
+            dest_device_id=dst_dev.id,
+            dest_device_name=dst_dev.name,
+            dest_index=dst_idx,
+            dest_interface=dst_iface,
+            line_name=line_name,
+        )
+        built.append((src_dev, dst_dev, ln_info))
+    return built
+
+
+def create_topo_file(
+    output_path: str | Path,
+    devices: list[dict[str, Any]],
+    links: list[dict[str, Any]] | None = None,
+    txttips: list[dict[str, Any]] | None = None,
+    layout: str = "grid",
+    start_com_port: int = 2000,
+) -> TopologyInfo:
+    """Create a validated Huawei eNSP `.topo` file atomically (with optional `vrpcfg.zip` configs)."""
+    path = Path(output_path).expanduser().resolve()
+    if path.suffix.lower() != ".topo":
+        path = path.with_suffix(".topo")
+
+    coords = _compute_layout_coords(len(devices), layout=layout)
+
+    # Pass 1: Pre-validate all explicit device names (case-insensitive), UUIDs, and explicit COM ports
+    used_ports: set[int] = set()
+    prepped_ids = _validate_and_reserve_device_specs(
+        devices, set(), set(), used_ports, is_modify=False
+    )
+
+    # Pass 2: Build DeviceInfo objects (reserving explicit ports first)
+    if start_com_port < 1 or start_com_port > 65535:
+        raise ValueError(f"Invalid start_com_port: {start_com_port} (must be 1..65535).")
+    next_port = start_com_port
+    built_devices: list[DeviceInfo] = []
+    dev_by_name_lower: dict[str, DeviceInfo] = {}
+    startup_configs: list[tuple[str, str]] = []
+
+    for idx, spec in enumerate(devices):
+        dev_info, next_port = _build_device_info_from_spec(
+            spec=spec,
+            dev_id=prepped_ids[idx],
+            default_cx=coords[idx][0],
+            default_cy=coords[idx][1],
+            used_ports=used_ports,
+            next_port=next_port,
+        )
+        built_devices.append(dev_info)
+        dev_by_name_lower[dev_info.name.lower()] = dev_info
+
+        if spec.get("startup_config"):
+            startup_configs.append((dev_info.id, str(spec["startup_config"])))
+
+    # Pass 3: Strictly validate & resolve all links in memory before writing anything
+    used_ports_per_dev: dict[str, set[int]] = {d.id: set() for d in built_devices}
+    built_links = _build_validated_links(links or [], dev_by_name_lower, used_ports_per_dev)
 
     # Assemble XML tree & commit atomically
     root = ET.Element("topo")
@@ -1284,11 +1331,8 @@ def create_topo_file(
         devs_el.append(_build_dev_element(d))
 
     lines_el = ET.SubElement(root, "lines")
-    dev_by_id = {d.id: d for d in built_devices}
-    for ln in built_links:
-        lines_el.append(
-            _build_line_element(dev_by_id[ln.src_device_id], dev_by_id[ln.dest_device_id], ln)
-        )
+    for src_dev, dst_dev, ln in built_links:
+        lines_el.append(_build_line_element(src_dev, dst_dev, ln))
 
     ET.SubElement(root, "shapes")
     tips_el = ET.SubElement(root, "txttips")
@@ -1358,17 +1402,17 @@ def modify_topo_file(
     # 1. Remove devices (in-memory only)
     remove_set = {r.strip().lower() for r in (remove_devices or []) if r.strip()}
     if remove_set:
-        removed_ids: set[str] = set()
+        removed_ids_lower: set[str] = set()
         for dev_el in list(devs_el.findall("dev")):
             dname = dev_el.attrib.get("name", "").lower()
             did = dev_el.attrib.get("id", "").lower()
             if dname in remove_set or did in remove_set:
-                removed_ids.add(dev_el.attrib.get("id", ""))
+                removed_ids_lower.add(did)
                 devs_el.remove(dev_el)
         for line_el in list(lines_el.findall("line")):
             if (
-                line_el.attrib.get("srcDeviceID") in removed_ids
-                or line_el.attrib.get("destDeviceID") in removed_ids
+                line_el.attrib.get("srcDeviceID", "").lower() in removed_ids_lower
+                or line_el.attrib.get("destDeviceID", "").lower() in removed_ids_lower
             ):
                 lines_el.remove(line_el)
 
@@ -1381,90 +1425,35 @@ def modify_topo_file(
 
     # 2. Validate & add devices (in-memory only)
     if add_devices:
-        # Reserve explicit ports & validate uniqueness upfront
-        add_ids: list[str] = []
-        for spec in add_devices:
-            name = str(spec.get("name", "")).strip()
-            if not name:
-                raise ValueError("Added device must have a non-empty 'name'.")
-            if name.lower() in existing_names_lower:
-                raise ValueError(f"Device '{name}' already exists in topology.")
-            existing_names_lower.add(name.lower())
-
-            dev_id = str(spec.get("id") or uuid.uuid4()).strip().upper()
-            if dev_id in existing_ids_upper:
-                raise ValueError(f"Duplicate device UUID '{dev_id}'.")
-            existing_ids_upper.add(dev_id)
-            add_ids.append(dev_id)
-
-            if "com_port" in spec and spec["com_port"] is not None:
-                p = int(spec["com_port"])
-                if p < 0 or p > 65535:
-                    raise ValueError(f"Invalid com_port {p} for device '{name}'.")
-                if p > 0:
-                    if p in used_ports:
-                        raise ValueError(f"Duplicate com_port {p} for device '{name}'.")
-                    used_ports.add(p)
-
+        add_ids = _validate_and_reserve_device_specs(
+            add_devices, existing_names_lower, existing_ids_upper, used_ports, is_modify=True
+        )
         next_port = max(used_ports, default=1999) + 1
         base_y = max((d.cy for d in info.devices), default=100.0) + 160.0
 
         for idx, spec in enumerate(add_devices):
-            name = str(spec["name"]).strip()
-            model = str(spec.get("model", "AR1220")).strip()
-            tpl = DEVICE_TEMPLATES.get(model, DEVICE_TEMPLATES["AR1220"])
-            is_cli = tpl["cli"] and model not in NON_CLI_MODELS
-            dev_id = add_ids[idx]
-
-            if "com_port" in spec and spec["com_port"] is not None:
-                com_port = int(spec["com_port"])
-            elif is_cli:
-                while next_port in used_ports:
-                    next_port += 1
-                if next_port > 65535:
-                    raise ValueError(
-                        f"Auto-assigned com_port overflow (>65535) for device '{name}'. "
-                        "Specify an explicit com_port."
-                    )
-                com_port = next_port
-                used_ports.add(com_port)
-                next_port += 1
-            else:
-                com_port = 0
-
-            cx = float(spec.get("cx", 180.0 + idx * 200.0))
-            cy = float(spec.get("cy", base_y))
-            settings = _build_device_settings(model, name, dev_id, spec)
-
-            iface_groups = [InterfaceGroup(**g) for g in tpl["interfaces"]]
-            if spec.get("add_serial"):
-                iface_groups.append(InterfaceGroup(sztype="Serial", interfacename="Serial", count=2))
-            slots = [SlotSpec(number="slot17", is_main_board=True, interfaces=iface_groups)]
-            if spec.get("add_serial"):
-                slots.append(SlotSpec(number=None, is_main_board=False, slot_id="1", slot_type="521"))
-
-            dev_info = DeviceInfo(
-                id=dev_id,
-                name=name,
-                model=model,
-                role=classify_device_role(model),
-                com_port=com_port,
-                bootmode=int(spec.get("bootmode", tpl["bootmode"])),
-                cx=cx,
-                cy=cy,
-                settings=settings,
-                slots=slots,
-                interfaces=expand_interfaces(model, slots),
+            dev_info, next_port = _build_device_info_from_spec(
+                spec=spec,
+                dev_id=add_ids[idx],
+                default_cx=180.0 + idx * 200.0,
+                default_cy=base_y,
+                used_ports=used_ports,
+                next_port=next_port,
             )
             devs_el.append(_build_dev_element(dev_info))
             if spec.get("startup_config"):
-                pending_configs.append((dev_id, str(spec["startup_config"])))
+                pending_configs.append((dev_info.id, str(spec["startup_config"])))
 
         info = _parse_topology_from_root(root, path)
 
     # 3. Update terminal settings non-destructively (in-memory only)
     if update_pc_settings:
-        pc_map = {str(item["name"]).strip().lower(): item for item in update_pc_settings}
+        pc_map: dict[str, dict[str, Any]] = {}
+        for item in update_pc_settings:
+            item_name = str(item.get("name", "")).strip()
+            if not item_name:
+                raise ValueError("Each entry in `update_pc_settings` must include a non-empty 'name'.")
+            pc_map[item_name.lower()] = item
         matched_keys: set[str] = set()
         for dev_el in devs_el.findall("dev"):
             dname = dev_el.attrib.get("name", "")
@@ -1492,41 +1481,9 @@ def modify_topo_file(
             used_ports_per_dev.setdefault(ln.src_device_id, set()).add(ln.src_index)
             used_ports_per_dev.setdefault(ln.dest_device_id, set()).add(ln.dest_index)
 
-        for link_spec in add_links:
-            src_name = str(link_spec["src"]).strip()
-            dst_name = str(link_spec["dst"]).strip()
-            src_dev = dev_by_name_lower.get(src_name.lower())
-            dst_dev = dev_by_name_lower.get(dst_name.lower())
-            if src_dev is None:
-                raise ValueError(f"Link source device not found: '{src_name}'")
-            if dst_dev is None:
-                raise ValueError(f"Link destination device not found: '{dst_name}'")
-
-            src_idx, src_iface = resolve_interface_index(
-                src_dev, link_spec.get("src_interface", "auto"), used_ports_per_dev[src_dev.id]
-            )
-            used_ports_per_dev[src_dev.id].add(src_idx)
-            dst_idx, dst_iface = resolve_interface_index(
-                dst_dev, link_spec.get("dst_interface", "auto"), used_ports_per_dev[dst_dev.id]
-            )
-            used_ports_per_dev[dst_dev.id].add(dst_idx)
-
-            line_name = str(link_spec.get("line_name", "")).strip() or (
-                "Serial"
-                if "serial" in src_iface.lower() or "serial" in dst_iface.lower()
-                else "Copper"
-            )
-            ln_info = LinkInfo(
-                src_device_id=src_dev.id,
-                src_device_name=src_dev.name,
-                src_index=src_idx,
-                src_interface=src_iface,
-                dest_device_id=dst_dev.id,
-                dest_device_name=dst_dev.name,
-                dest_index=dst_idx,
-                dest_interface=dst_iface,
-                line_name=line_name,
-            )
+        for src_dev, dst_dev, ln_info in _build_validated_links(
+            add_links, dev_by_name_lower, used_ports_per_dev
+        ):
             lines_el.append(_build_line_element(src_dev, dst_dev, ln_info))
 
     # 5. Validate serialized XML in memory BEFORE touching disk, then commit atomically!
@@ -1675,16 +1632,7 @@ def _validate_safe_archive_segment(segment: str, field_name: str) -> str:
 def _extract_paper_xml_metadata(raw_topo_bytes: bytes) -> tuple[dict[str, str], bytes]:
     """Parse optional trailing `<paper>...</paper>` block from `.topo` bytes and return `(meta, stripped_bytes)`."""
     meta: dict[str, str] = {}
-    text, encoding, bom = _decode_topo_xml_with_meta(raw_topo_bytes)
-    # Inspect original decoded text before `<paper>` stripping
-    if raw_topo_bytes.startswith(b"\xff\xfe"):
-        orig_text = raw_topo_bytes[2:].decode("utf-16-le", errors="replace")
-    elif raw_topo_bytes.startswith(b"\xfe\xff"):
-        orig_text = raw_topo_bytes[2:].decode("utf-16-be", errors="replace")
-    elif raw_topo_bytes.startswith(b"\xef\xbb\xbf"):
-        orig_text = raw_topo_bytes[3:].decode("utf-8", errors="replace")
-    else:
-        orig_text = _decode_chinese_text(raw_topo_bytes)
+    orig_text, encoding, bom = _decode_raw_topo_text(raw_topo_bytes)
 
     m_close = re.search(r"</topo\s*>", orig_text, re.IGNORECASE)
     if not m_close:
@@ -1777,8 +1725,15 @@ def extract_paper_file(
             if name.lower() == "vrpcfg.cfg":
                 cfg_by_guid[guid.lower()] = _decode_chinese_text(payload)
                 zip_out = target_dir / "vrpcfg.zip"
-                with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr("vrpcfg.cfg", payload)
+                tmp_zip = target_dir / f".vrpcfg.{uuid.uuid4().hex}.tmp"
+                try:
+                    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        zf.writestr("vrpcfg.cfg", payload)
+                    tmp_zip.replace(zip_out)
+                except Exception:
+                    if tmp_zip.exists():
+                        tmp_zip.unlink()
+                    raise
                 extracted_files.append(str(zip_out))
         else:
             out_file = dest / name
@@ -1841,8 +1796,8 @@ def parse_exam_result_html(result_html_path: str | Path) -> dict[str, Any]:
                 cleaned.append(txt)
         return cleaned
 
-    m_cand = re.search(r"考生ID:\s*([^&\s<]+)", raw_text)
-    m_ans = re.search(r"答案文件名:\s*([^<\r\n]+)", raw_text)
+    m_cand = re.search(r"考生ID[:：]\s*([^&\s<]+)", raw_text)
+    m_ans = re.search(r"答案文件名[:：]\s*([^<\r\n]+)", raw_text)
 
     rows = re.findall(r'<tr\s+bgcolor="([^"]+)"[^>]*>(.*?)</tr>', raw_text, flags=re.IGNORECASE | re.DOTALL)
     total_got = 0
@@ -1861,7 +1816,8 @@ def parse_exam_result_html(result_html_path: str | Path) -> dict[str, Any]:
         if not full_str.isdigit():
             continue
         full_pts = int(full_str)
-        got_pts = int(m_val.group(1)) if (m_val and m_val.group(1).isdigit()) else 0
+        val_str = m_val.group(1).strip() if m_val else ""
+        got_pts = int(val_str) if val_str.isdigit() else 0
         if full_pts == 0:
             continue
 
@@ -1902,6 +1858,13 @@ def parse_exam_result_html(result_html_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _normalize_host(host: str) -> str:
+    h = host.strip()
+    if not h or h.lower() == "localhost":
+        return "127.0.0.1"
+    return h
+
+
 class TopologyRegistry:
     """Holds the active `.topo` file and optional standalone device port aliases."""
 
@@ -1925,7 +1888,8 @@ class TopologyRegistry:
             raise ValueError("Alias name cannot be empty.")
         if port <= 0 or port > 65535:
             raise ValueError(f"Invalid Telnet port: {port}")
-        entry = {"name": clean_name, "host": host, "port": int(port), "note": note}
+        clean_host = host.strip() or "127.0.0.1"
+        entry = {"name": clean_name, "host": clean_host, "port": int(port), "note": note}
         self._aliases[clean_name.lower()] = entry
         return entry
 
@@ -1965,20 +1929,10 @@ class TopologyRegistry:
         return self._aliases.get(name.strip().lower())
 
     def get_alias_by_port(self, port: int, host: str = "127.0.0.1") -> dict[str, Any] | None:
-        norm_target = "127.0.0.1" if host.strip().lower() == "localhost" else host.strip()
+        norm_target = _normalize_host(host)
         for item in self._aliases.values():
-            norm_item = "127.0.0.1" if item["host"].strip().lower() == "localhost" else item["host"].strip()
-            if item["port"] == port and norm_item == norm_target:
+            if item["port"] == port and _normalize_host(item["host"]) == norm_target:
                 return item
-        return None
-
-    def get_device(self, name_or_id: str) -> DeviceInfo | None:
-        if self.active is None:
-            return None
-        needle = name_or_id.strip().lower()
-        for dev in self.active.devices:
-            if dev.name.lower() == needle or dev.id.lower() == needle:
-                return dev
         return None
 
     def get_device_by_port(self, port: int) -> DeviceInfo | None:
@@ -2018,7 +1972,7 @@ class TopologyRegistry:
     ) -> tuple[str, int, str]:
         """Resolve `(device_name, port, host)` into `(host, port, label)` with strict conflict checks."""
         topo = topo_override if topo_override is not None else self.active
-        norm_host = "127.0.0.1" if host.strip().lower() == "localhost" else host.strip()
+        norm_host = _normalize_host(host)
         is_local = norm_host.lower() in ("127.0.0.1", "::1")
 
         def _topo_by_port(p: int) -> DeviceInfo | None:
@@ -2054,12 +2008,7 @@ class TopologyRegistry:
                 if topo_override is None:
                     alias_by_name = self.get_alias(dev_clean)
                     if alias_by_name is not None:
-                        alias_norm_host = (
-                            "127.0.0.1"
-                            if alias_by_name["host"].strip().lower() == "localhost"
-                            else alias_by_name["host"].strip()
-                        )
-                        if alias_by_name["port"] != p_int or alias_norm_host != norm_host:
+                        if alias_by_name["port"] != p_int or _normalize_host(alias_by_name["host"]) != norm_host:
                             raise ValueError(
                                 f"Target conflict: alias '{alias_by_name['name']}' is mapped to "
                                 f"{alias_by_name['host']}:{alias_by_name['port']}, not {host}:{p_int}."

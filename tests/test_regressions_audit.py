@@ -918,4 +918,263 @@ async def test_final_wait_ready_stops_immediately_on_wrong_credentials() -> None
     assert written == [b"admin\r", b"wrongpass\r"]
 
 
+# --- Optimization & Bug-Hunt Pass Regressions ---
+
+
+async def test_opt_undo_sysname_leading_comment_push_clean_output_and_iac_escape() -> None:
+    from ensp_mcp.telnet_client import clean_vrp_output
+
+    # 1. clean_vrp_output must NOT strip real output lines that happen to end with a short command
+    assert clean_vrp_output("Status: okq\r\n<R1>", command="q", prompt="<R1>") == "Status: okq"
+    assert clean_vrp_output("<R1>display version\r\nVRP 5.130\r\n<R1>", command="display version", prompt="<R1>") == "VRP 5.130"
+
+    # 2. Overlong SB ending with escaped IAC IAC must NOT prematurely end discard on leading SE
+    s_iac = VRPTelnetSession()
+    chunk1 = bytes([IAC, SB, 24]) + (b"A" * 5000) + bytes([IAC, IAC])
+    chunk2 = bytes([SE]) + b"STILL_SB" + bytes([IAC, SE]) + b"<R1>"
+    out1, _ = s_iac._strip_and_negotiate_iac(chunk1)
+    assert out1 == b""
+    assert s_iac._in_sb_discard is True
+    out2, _ = s_iac._strip_and_negotiate_iac(chunk2)
+    assert out2 == b"<R1>"
+    assert s_iac._in_sb_discard is False
+
+    # 3. `undo sysname` updates _known_sysname cleanly without timing out, and leading `#` before `system-view` is skipped
+    srv = MockVRPServer(sysname="R9")
+    orig_handle = srv._handle
+
+    async def _undo_sysname_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            sysname = "R9"
+            view = "user"
+            writer.write(f"\r\n<{sysname}>".encode())
+            await writer.drain()
+            while True:
+                data = await reader.read(1024)
+                if not data:
+                    break
+                for part in data.decode("utf-8", errors="replace").replace("\r\n", "\r").split("\r")[:-1]:
+                    cmd = part.strip()
+                    low = cmd.lower()
+                    if low in ("system-view", "sys"):
+                        if view == "system":
+                            writer.write(f"{cmd}\r\nError: Unrecognized command.\r\n[{sysname}]".encode())
+                        else:
+                            view = "system"
+                            writer.write(f"{cmd}\r\n[{sysname}]".encode())
+                    elif low == "undo sysname":
+                        sysname = "Huawei"
+                        writer.write(f"{cmd}\r\n[{sysname}]".encode())
+                    elif low == "return":
+                        view = "user"
+                        writer.write(f"{cmd}\r\n<{sysname}>".encode())
+                    else:
+                        prompt = f"<{sysname}>" if view == "user" else f"[{sysname}]"
+                        writer.write(f"{cmd}\r\n{prompt}".encode())
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    _ = orig_handle
+    custom_srv = await asyncio.start_server(_undo_sysname_server, "127.0.0.1", 0)
+    port = custom_srv.sockets[0].getsockname()[1]
+    sess = VRPTelnetSession(host="127.0.0.1", port=port)
+    try:
+        res = await sess.push_config(
+            commands=["# banner comment", "", "system-view", "undo sysname"],
+            save=False,
+        )
+        assert res.success is True
+        assert sess.sysname == "Huawei"
+        with pytest.raises(ValueError, match="timeout must be > 0"):
+            await sess.execute("display version", timeout=0)
+    finally:
+        await sess.close()
+        custom_srv.close()
+        await custom_srv.wait_closed()
+
+
+async def test_opt_inspector_footer_ipv6_route_and_dedup_checks() -> None:
+    from ensp_mcp.inspector import extract_config_section, inspect_device
+    from ensp_mcp.models import CommandExecutionResult
+
+    # 1. Trailing VRP summary lines must NOT be parsed as interfaces, and ^down is handled
+    out = (
+        "Interface                         IP Address/Mask      Physical   Protocol\n"
+        "GigabitEthernet0/0/0              10.0.1.1/24          up         up\n"
+        "GigabitEthernet0/0/1              10.0.2.1/24          ^down      down\n"
+        "The number of interface that is UP in Physical is 1\n"
+        "The number of interface that is DOWN in Physical is 1\n"
+    )
+    ifaces = parse_ip_interface_brief(out)
+    assert [i["interface"] for i in ifaces] == ["GigabitEthernet0/0/0", "GigabitEthernet0/0/1"]
+    assert ifaces[1]["physical_base"] == "down"
+    assert ifaces[1]["physical_flag"] == "^"
+
+    # 2. extract_config_section handles whitespace around `#`
+    cfg = "# \nospf 1\n area 0\n # \ninterface GE0/0/0\n#"
+    assert "ospf 1" in extract_config_section(cfg, "ospf")
+    assert "GE0/0/0" not in extract_config_section(cfg, "ospf")
+
+    # 3. inspect_device deduplicates repeated checks; diagnose_connectivity includes raw_ipv6_route
+    fake_sess = Mock()
+    fake_sess.host = "127.0.0.1"
+    fake_sess.port = 2000
+    fake_sess.sysname = "R1"
+    fake_sess.execute = AsyncMock(
+        return_value=CommandExecutionResult(
+            command="display ospf peer brief",
+            output="0.0.0.0 GigabitEthernet0/0/0 2.2.2.2 Full",
+            prompt="<R1>",
+            view="user",
+            completed=True,
+            has_error=False,
+        )
+    )
+    report = await inspect_device(fake_sess, "R1", checks=["ospf", "OSPF"])
+    assert fake_sess.execute.call_count == 1
+    assert "ospf" in report["checks"]
+
+    fake_sess.execute = AsyncMock(
+        side_effect=[
+            CommandExecutionResult(
+                command="ping ipv6 -c 3 2001:db8::2",
+                output="3 packet(s) transmitted\n0 packet(s) received\n100.00% packet loss",
+                prompt="<R1>",
+                view="user",
+                completed=True,
+            ),
+            CommandExecutionResult(
+                command="display ipv6 routing-table 2001:db8::2",
+                output="Routing Table : Public\nDestinations : 1 Routes : 1\n2001:db8::/64 Direct",
+                prompt="<R1>",
+                view="user",
+                completed=True,
+            ),
+            CommandExecutionResult(
+                command="display ip interface brief",
+                output="Interface IP Address/Mask Physical Protocol\n",
+                prompt="<R1>",
+                view="user",
+                completed=True,
+            ),
+            CommandExecutionResult(
+                command="display ospf peer brief",
+                output="",
+                prompt="<R1>",
+                view="user",
+                completed=True,
+            ),
+        ]
+    )
+    diag6 = await diagnose_connectivity(fake_sess, "R1", "2001:db8::2")
+    assert "raw_ipv6_route" in diag6
+    assert "2001:db8::/64" in diag6["raw_ipv6_route"]
+
+
+def test_opt_state_store_keeps_newest_history_rows(tmp_path: Path) -> None:
+    from ensp_mcp import state_store as ss
+
+    store = StateStore(tmp_path / "hist_prune")
+    with patch.object(ss, "MAX_HISTORY_ROWS", 3):
+        for i in range(1, 6):
+            store.append_history(
+                {
+                    "seq": i,
+                    "timestamp": f"2026-01-01 00:00:0{i}",
+                    "device": "R1",
+                    "sysname": "R1",
+                    "host": "127.0.0.1",
+                    "port": 2000,
+                    "mode": "exec",
+                    "command": f"cmd-{i}",
+                }
+            )
+        rows = store.load_history()
+    assert [r["command"] for r in rows] == ["cmd-3", "cmd-4", "cmd-5"]
+
+
+async def test_opt_topo_utf16_paper_mixed_case_remove_backup_and_ping_validation(tmp_path: Path) -> None:
+    from ensp_mcp.topo_manager import _extract_paper_xml_metadata
+
+    # 1. BOM-less UTF-16-LE .topo with trailing <paper> block decodes & strips cleanly
+    raw_u16 = (
+        '<?xml version="1.0" encoding="UNICODE" ?>\r\n'
+        '<topo><devices /><lines /></topo>\r\n'
+        '<paper><PaperID>U16-ID</PaperID></paper>\r\n'
+    ).encode("utf-16-le")
+    meta, stripped = _extract_paper_xml_metadata(raw_u16)
+    assert meta["PaperID"] == "U16-ID"
+    assert "<paper>" not in stripped.decode("utf-16-le")
+
+    # 2. Mixed-case UUID removal strips connected links
+    topo_path = tmp_path / "mixed_case.topo"
+    topo_path.write_text(
+        '<?xml version="1.0" encoding="UNICODE" ?>\n'
+        '<topo>\n'
+        '  <devices>\n'
+        '    <dev id="AAAA-1111" name="R1" model="AR1220" com_port="2000" cx="100" cy="100">'
+        '      <slot number="slot17" isMainBoard="1"><interface sztype="Ethernet" interfacename="GE" count="2"/></slot>'
+        '    </dev>\n'
+        '    <dev id="BBBB-2222" name="R2" model="AR1220" com_port="2001" cx="300" cy="100">'
+        '      <slot number="slot17" isMainBoard="1"><interface sztype="Ethernet" interfacename="GE" count="2"/></slot>'
+        '    </dev>\n'
+        '  </devices>\n'
+        '  <lines>\n'
+        '    <line srcDeviceID="aaaa-1111" destDeviceID="bbbb-2222"><interfacePair lineName="Copper" srcIndex="0" tarIndex="0"/></line>\n'
+        '  </lines>\n'
+        '</topo>\n',
+        encoding="utf-8",
+    )
+    updated = modify_topo_file(topo_path, remove_devices=["R1"])
+    assert len(updated.devices) == 1
+    assert len(updated.links) == 0
+
+    # 3. ensp_backup_configs fails validation BEFORE creating output_dir
+    server.registry.active = None
+    server.registry.clear_aliases()
+    nonexistent_dir = tmp_path / "should_not_be_created"
+    with pytest.raises(ValueError, match="empty"):
+        await server.ensp_backup_configs(output_dir=str(nonexistent_dir), devices=[])
+    assert not nonexistent_dir.exists()
+
+    # 4. ensp_ping_test rejects multi-device + port combination
+    with pytest.raises(ValueError, match="Cannot combine multiple"):
+        await server.ensp_ping_test(targets=["10.0.0.1"], devices=["R1", "R2"], port=2000)
+
+    # 5. ensp_diff_configs decodes GB18030 files cleanly without mojibake
+    fa = tmp_path / "a.cfg"
+    fb = tmp_path / "b.cfg"
+    fa.write_bytes("description 核心上联口\n".encode("gb18030"))
+    fb.write_bytes("description 核心下联口\n".encode("gb18030"))
+    diff = await server.ensp_diff_configs(baseline_path=str(fa), compare_path=str(fb))
+    assert "核心上联口" in diff["diff"]
+    assert "核心下联口" in diff["diff"]
+
+
+def test_opt_explainer_prompt_context_bfd_stack_and_interface_name() -> None:
+    from ensp_mcp.explainer import _describe_interface
+
+    # Actual prompt_before `[R1-bgp]` classifies `network` as BGP even without prior `bgp` command
+    exp = explain_command_sequence(
+        ["network 10.0.0.0 24"],
+        device_name="R1",
+        statuses=[{"prompt_before": "[R1-bgp]", "prompt_after": "[R1-bgp]"}],
+    )
+    assert exp[0]["category"] == "BGP 动态路由"
+
+    # BFD view stack tracks `quit` back to system-view instead of dropping to user-view
+    bfd_exp = explain_command_sequence(
+        ["system-view", "bfd 100 bind peer-ip 5.5.5.2", "quit", "ip route-static 0.0.0.0 0 1.1.1.1"],
+        device_name="R4",
+    )
+    assert bfd_exp[2]["view_after"] == "系统视图 [设备名]"
+    assert bfd_exp[3]["view_before"] == "系统视图 [设备名]"
+
+    # Stack-Port must not be mislabeled as Serial WAN interface
+    assert "串行" not in _describe_interface("Stack-Port0/1")
+    assert "串行" in _describe_interface("S2/0/0")
+
+
+
 

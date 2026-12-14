@@ -3,7 +3,6 @@
 Uses official MFC `WM_COMMAND` IDs extracted from `eNSP_Client.exe`:
 - `32801` (`Ctrl+Alt+A`): Start All Devices
 - `32802` (`Ctrl+Alt+C`): Stop All Devices
-- `57603` (`Ctrl+S`): Save Topology
 
 Safeguards:
 - Strict multi-window disambiguation (binds target topology to its exact HWND/PID)
@@ -19,6 +18,7 @@ import asyncio
 import ctypes
 import os
 import re
+import sys
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -41,7 +41,6 @@ from ensp_mcp.telnet_client import (
 WM_COMMAND = 0x0111
 CMD_START_ALL_DEVICES = 32801
 CMD_STOP_ALL_DEVICES = 32802
-CMD_SAVE_TOPO = 57603
 
 BOOTING_HINT_RE = re.compile(
     r"(?:#{3,}|The device is running|Starting|Booting|Press ENTER|Please press enter|Uncompressing|Auto-Config)",
@@ -203,7 +202,74 @@ def dialogs_for_pid(dialogs: list[dict[str, Any]], pid: int | None) -> list[dict
     return [d for d in dialogs if d.get("pid") == pid]
 
 
-def post_ensp_wm_command(cmd_id: int, hwnd: int | None = None) -> dict[str, Any]:
+ALLOWED_WM_COMMANDS = {CMD_START_ALL_DEVICES, CMD_STOP_ALL_DEVICES}
+
+
+def _post_wm_command_via_uac(target_hwnd: int, cmd_id: int, timeout_ms: int = 30000) -> None:
+    """Trigger a standard Windows UAC prompt to send an allowlisted `WM_COMMAND` to an elevated eNSP window."""
+    if not isinstance(target_hwnd, int) or target_hwnd <= 0:
+        raise ValueError(f"Invalid target window HWND: {target_hwnd}")
+    if cmd_id not in ALLOWED_WM_COMMANDS:
+        raise ValueError(f"Unsupported WM_COMMAND ID for elevated dispatch: {cmd_id}")
+
+    import win32api
+    import win32con
+    import win32event
+    import win32process
+    from win32com.shell import shell, shellcon
+
+    inline_code = (
+        "import ctypes, sys; from ctypes import wintypes; "
+        "f = ctypes.windll.user32.PostMessageW; "
+        "f.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]; "
+        "f.restype = wintypes.BOOL; "
+        "sys.exit(0 if f(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), 0) else 1)"
+    )
+    params = f'-c "{inline_code}" {int(target_hwnd)} {WM_COMMAND} {int(cmd_id)}'
+
+    try:
+        proc_info = shell.ShellExecuteEx(
+            fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,
+            lpVerb="runas",
+            lpFile=sys.executable,
+            lpParameters=params,
+            nShow=win32con.SW_HIDE,
+        )
+    except Exception as exc:
+        err_code = getattr(exc, "winerror", None) or (
+            exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+        )
+        if err_code == 1223:  # ERROR_CANCELLED
+            raise PermissionError(
+                "Windows UAC prompt for eNSP Start/Stop was cancelled by the user. "
+                "Click 'Yes' on the UAC dialog, start `scripts/start-admin.bat` once, "
+                "or click Start/Stop Devices in eNSP manually."
+            ) from exc
+        raise PermissionError(f"Failed to launch elevated UAC helper for WM_COMMAND: {exc}") from exc
+
+    h_proc = proc_info.get("hProcess")
+    if not h_proc:
+        return
+    try:
+        wait_rc = win32event.WaitForSingleObject(h_proc, timeout_ms)
+        if wait_rc != win32event.WAIT_OBJECT_0:
+            raise RuntimeError(
+                f"Elevated WM_COMMAND helper did not finish within {timeout_ms // 1000}s."
+            )
+        exit_code = win32process.GetExitCodeProcess(h_proc)
+        if exit_code != 0:
+            raise RuntimeError(
+                f"Elevated PostMessageW(hwnd={target_hwnd}, cmd={cmd_id}) failed with exit code {exit_code}."
+            )
+    finally:
+        win32api.CloseHandle(h_proc)
+
+
+def post_ensp_wm_command(
+    cmd_id: int,
+    hwnd: int | None = None,
+    allow_uac_prompt: bool = False,
+) -> dict[str, Any]:
     """Send an MFC `WM_COMMAND` message directly to a specific `eNSP_Client.exe` main window."""
     if os.name != "nt":
         raise RuntimeError("Controlling eNSP GUI is only supported on Windows.")
@@ -218,21 +284,30 @@ def post_ensp_wm_command(cmd_id: int, hwnd: int | None = None) -> dict[str, Any]
         )
 
     target_hwnd = target_win["hwnd"]
+    elevated_via_uac = False
     try:
         win32api.PostMessage(target_hwnd, WM_COMMAND, cmd_id, 0)
     except Exception as exc:
         err_code = getattr(exc, "winerror", None) or (exc.args[0] if exc.args and isinstance(exc.args[0], int) else None)
         if err_code == 5:
-            raise PermissionError(
-                "Windows UIPI blocked WM_COMMAND to eNSP_Client.exe (Access Denied / error 5): "
-                "eNSP_Client.exe is running elevated as Administrator while this MCP server is not. "
-                "Either run your MCP host as Administrator or click Start/Stop Devices in eNSP manually "
-                "(Telnet CLI automation on ports 2000-2099 still works without elevation)."
-            ) from exc
-        raise
+            if allow_uac_prompt:
+                _post_wm_command_via_uac(target_hwnd, cmd_id)
+                elevated_via_uac = True
+            else:
+                raise PermissionError(
+                    "Windows UIPI blocked WM_COMMAND to eNSP_Client.exe (Access Denied / error 5): "
+                    "eNSP_Client.exe is running elevated as Administrator while this MCP server is not. "
+                    "Options: (1) pass `allow_uac_prompt=True` to trigger a standard Windows UAC prompt, "
+                    "(2) run `scripts/start-admin.bat` once for a persistent elevated MCP server, or "
+                    "(3) click Start/Stop Devices in eNSP manually "
+                    "(Telnet CLI automation on ports 2000-2099 still works without elevation)."
+                ) from exc
+        else:
+            raise
     return {
-        "method": "WM_COMMAND",
+        "method": "WM_COMMAND_UAC" if elevated_via_uac else "WM_COMMAND",
         "sent": True,
+        "elevated_via_uac": elevated_via_uac,
         "hwnd": target_hwnd,
         "pid": target_win.get("pid"),
         "title": target_win.get("title", ""),
@@ -333,8 +408,12 @@ async def ensure_ensp_ready_window(
             )
         await asyncio.sleep(settle_seconds)
         mains, dialogs = find_ensp_windows()
-        # Re-resolve to pick up updated title after load
-        reselected = select_ensp_window(mains, hwnd=selected["hwnd"])
+        # Re-resolve to pick up updated title or handle splash-screen -> main-frame HWND transition
+        reselected = next((w for w in mains if w.get("hwnd") == selected["hwnd"]), None)
+        if reselected is None:
+            reselected = select_ensp_window(mains, topo_path=resolved_topo)
+        if reselected is None and launched_pid:
+            reselected = next((w for w in mains if w.get("pid") == launched_pid), None)
         if reselected is not None:
             selected = reselected
 
@@ -368,12 +447,17 @@ async def _is_port_open(host: str, port: int, timeout: float = 0.4) -> bool:
 
 
 async def probe_discrete_ports(
-    targets: list[tuple[str, str, int]], timeout: float = 0.3
+    targets: list[tuple[str, str, int]],
+    timeout: float = 0.3,
+    session_pool: TelnetSessionPool | None = None,
 ) -> list[tuple[str, str, int]]:
     """Return the subset of explicit `(label, host, port)` endpoints currently accepting TCP."""
-    states = await asyncio.gather(
-        *(_is_port_open(host, port, timeout=timeout) for _, host, port in targets)
-    )
+    async def _check(host: str, port: int) -> bool:
+        if session_pool is not None and session_pool.peek_connected(host, port) is not None:
+            return True
+        return await _is_port_open(host, port, timeout=timeout)
+
+    states = await asyncio.gather(*(_check(host, port) for _, host, port in targets))
     return [t for t, is_open in zip(targets, states) if is_open]
 
 
@@ -388,6 +472,9 @@ async def wait_single_device_ready(
     session_pool: TelnetSessionPool | None = None,
 ) -> dict[str, Any]:
     """Wait until a single eNSP device finishes booting and passes an active VRP prompt verification."""
+    if timeout <= 0:
+        raise ValueError(f"timeout must be > 0 (got {timeout}).")
+    poll_interval = max(0.05, poll_interval)
     start = time.monotonic()
     deadline = start + timeout
     state = "waiting_port"
@@ -465,8 +552,7 @@ async def wait_single_device_ready(
                             asyncio.open_connection(host, port),
                             timeout=min(3.0, max(0.5, deadline - time.monotonic())),
                         )
-                        sess._iac_buf.clear()
-                        sess._decoder.reset()
+                        sess._reset_protocol_state()
                         buf = ""
                         sent_user = False
                         sent_pass = False
@@ -675,6 +761,9 @@ async def wait_devices_stopped(
     poll_interval: float = 0.6,
 ) -> dict[str, Any]:
     """Wait until all target Telnet ports actively refuse connections (2 consecutive confirmations)."""
+    if timeout <= 0:
+        raise ValueError(f"timeout must be > 0 (got {timeout}).")
+    poll_interval = max(0.05, poll_interval)
     start = time.monotonic()
     deadline = start + timeout
 

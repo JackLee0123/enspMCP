@@ -171,9 +171,6 @@ class CommandHistoryRecorder:
         self._on_append = on_append
         self._on_clear = on_clear
 
-    def export_entries(self) -> list[dict[str, Any]]:
-        return [e.to_dict() for e in self._entries]
-
     def load_entries(self, raw_entries: list[dict[str, Any]]) -> int:
         self._entries.clear()
         max_seq = 0
@@ -357,18 +354,18 @@ def _describe_interface(iface: str) -> str:
             f"物理口的逻辑子接口 {raw}（常用于单臂路由，子接口号 .{m_sub.group(3)} 只是逻辑编号，"
             "实际承载哪个 VLAN 由接口内的 `dot1q termination vid` 命令决定）"
         )
-    if low.startswith(("gigabitethernet", "ge")):
+    if low.startswith("gigabitethernet") or re.match(r"^ge\d", low):
         return f"千兆以太网接口 {raw}"
     if low.startswith(("ethernet", "eth-trunk")):
         if low.startswith("eth-trunk"):
             return f"链路聚合逻辑口 {raw}（把多根物理网线捆绑成一条高带宽/高可靠通道）"
         return f"百兆以太网接口 {raw}"
-    if low.startswith(("loopback", "lo")):
+    if low.startswith("loopback") or re.match(r"^lo\d", low):
         return f"环回逻辑接口 {raw}（永不宕机的虚拟接口，常用于 Router-ID、管理地址或测试）"
     if low.startswith("vlanif"):
         vid = re.sub(r"\D+", "", raw)
         return f"VLAN {vid} 的三层虚接口 {raw}（充当 VLAN {vid} 内主机的默认网关）"
-    if low.startswith(("serial", "s")):
+    if low.startswith("serial") or re.match(r"^s\d", low):
         return f"串行广域网接口 {raw}"
     if low.startswith("null"):
         return f"黑洞接口 {raw}（进入该接口的流量会被直接丢弃，常用于防环）"
@@ -420,6 +417,14 @@ def _advance_view_stack(cmd_low: str, stack: list[str]) -> list[str]:
         return ["用户视图 <设备名>", "系统视图 [设备名]", "用户界面视图 [ui]"]
     if cmd_low == "aaa":
         return ["用户视图 <设备名>", "系统视图 [设备名]", "AAA 视图 [aaa]"]
+    if re.match(r"^bfd\s+\S+\s+bind\b", cmd_low):
+        return ["用户视图 <设备名>", "系统视图 [设备名]", "BFD 会话视图 [bfd-session]"]
+    if cmd_low == "stp region-configuration":
+        return ["用户视图 <设备名>", "系统视图 [设备名]", "MSTP 域视图 [mst-region]"]
+    if cmd_low.startswith("port-group "):
+        return ["用户视图 <设备名>", "系统视图 [设备名]", "端口组视图 [port-group]"]
+    if re.match(r"^route-policy\s+\S+\s+(?:permit|deny)\s+node\s+\d+", cmd_low):
+        return ["用户视图 <设备名>", "系统视图 [设备名]", "路由策略视图 [route-policy]"]
     return st
 
 
@@ -721,16 +726,22 @@ def _explain_single_rule(cmd: str, current_view: str) -> dict[str, str]:
             "why_needed": "路由器默认只认识直连网段，去往非直连网段必须靠静态路由或动态路由协议指路。",
         }
 
-    m = re.match(r"^ospf(?:\s+(\d+))?(?:\s+router-id\s+(\d+\.\d+\.\d+\.\d+))?$", s, re.IGNORECASE)
+    m = re.match(
+        r"^ospf(?:\s+(\d+))?(?:\s+router-id\s+(\d+\.\d+\.\d+\.\d+))?(?:\s+vpn-instance\s+(\S+))?$",
+        s,
+        re.IGNORECASE,
+    )
     if m:
         pid = m.group(1) or "1"
         rid = m.group(2)
+        vpn = m.group(3)
         rid_txt = f"，并将它的 OSPF 身份证号（Router-ID）固定设为 `{rid}`" if rid else ""
+        vpn_txt = f"（绑定 VPN 实例 `{vpn}`）" if vpn else ""
         return {
             "category": "OSPF 动态路由",
-            "summary": f"启动 OSPF 进程 {pid}" + (f"（Router-ID {rid}）" if rid else ""),
+            "summary": f"启动 OSPF 进程 {pid}" + (f"（Router-ID {rid}）" if rid else "") + vpn_txt,
             "beginner_explanation": (
-                f"在路由器上开启 OSPF 动态路由协议（本地进程号 `{pid}`）{rid_txt}并进入 OSPF 配置视图。"
+                f"在路由器上开启 OSPF 动态路由协议（本地进程号 `{pid}`）{rid_txt}{vpn_txt}并进入 OSPF 配置视图。"
                 "开启后路由器之间可以自动交换路由地图，无需一条条手写静态路由。"
             ),
             "why_needed": "OSPF 是企业网最常用的动态路由协议，Router-ID 用来全网唯一标识这台路由器。",
@@ -746,7 +757,18 @@ def _explain_single_rule(cmd: str, current_view: str) -> dict[str, str]:
             "beginner_explanation": f"创建并进入 OSPF 区域 `{area_id}`{extra}，接下来在这里宣告哪些网段属于该区域。",
             "why_needed": "OSPF 通过划分区域来控制路由计算范围，邻居两端必须在同一个 Area 才能建邻。",
         }
-    m = re.match(r"^network\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+)$", s, re.IGNORECASE)
+    m = re.match(r"^network\s+(\d+\.\d+\.\d+\.\d+)\s+mask\s+(\S+)$", s, re.IGNORECASE)
+    if m:
+        ip_str, mask_str = m.group(1), m.group(2)
+        return {
+            "category": "DHCP 服务",
+            "summary": f"设置 DHCP 地址池可分配网段为 {ip_str}（掩码 {_describe_mask(mask_str)}）",
+            "beginner_explanation": (
+                f"指定当前 DHCP 地址池向终端自动分配 IPv4 地址的范围：`{ip_str}`，掩码为 {_describe_mask(mask_str)}。"
+            ),
+            "why_needed": "告诉 DHCP 服务器该地址池可以下发哪个网段的 IP 地址。",
+        }
+    m = re.match(r"^network\s+(\d+\.\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+\.\d+|\d{1,2})$", s, re.IGNORECASE)
     if m:
         ip_str, second = m.group(1), m.group(2)
         if "bgp" in current_view.lower():
@@ -758,15 +780,16 @@ def _explain_single_rule(cmd: str, current_view: str) -> dict[str, str]:
                 ),
                 "why_needed": "BGP 不会自动通告直连路由，必须明确 `network` 宣告（且要求路由表里先精确存在该路由）。",
             }
-        return {
-            "category": "OSPF 动态路由",
-            "summary": f"宣告网段 {ip_str}（反掩码 {second}）加入当前区域",
-            "beginner_explanation": (
-                f"把落在该范围内的本机接口激活 OSPF：{_describe_wildcard(ip_str, second)}。"
-                "激活后，这些接口既会向外发送 Hello 包找邻居，也会把自己的网段信息通告给其他路由器。"
-            ),
-            "why_needed": "告诉 OSPF 哪些接口要参与邻居发现和路由通告。",
-        }
+        if "." in second:
+            return {
+                "category": "OSPF 动态路由",
+                "summary": f"宣告网段 {ip_str}（反掩码 {second}）加入当前区域",
+                "beginner_explanation": (
+                    f"把落在该范围内的本机接口激活 OSPF：{_describe_wildcard(ip_str, second)}。"
+                    "激活后，这些接口既会向外发送 Hello 包找邻居，也会把自己的网段信息通告给其他路由器。"
+                ),
+                "why_needed": "告诉 OSPF 哪些接口要参与邻居发现和路由通告。",
+            }
     m = re.match(r"^network\s+(\d+\.\d+\.\d+\.\d+)$", s, re.IGNORECASE)
     if m:
         return {
@@ -1061,16 +1084,17 @@ def _explain_single_rule(cmd: str, current_view: str) -> dict[str, str]:
     # --- 7. 通用 `undo <cmd>` 递归解释 ---
     if low.startswith("undo "):
         inner = s[5:].strip()
-        inner_exp = _explain_single_rule(inner, current_view)
-        return {
-            "category": inner_exp["category"],
-            "summary": f"取消/关闭：{inner_exp['summary']}",
-            "beginner_explanation": (
-                f"在华为设备中，`undo` 相当于“撤销/取消”。这条命令用于撤销 `{inner}` 的配置"
-                f"（原命令含义：{inner_exp['summary']}）。"
-            ),
-            "why_needed": "清除错误配置或关闭默认开启的功能。",
-        }
+        if inner and not inner.lower().startswith("undo "):
+            inner_exp = _explain_single_rule(inner, current_view)
+            return {
+                "category": inner_exp["category"],
+                "summary": f"取消/关闭：{inner_exp['summary']}",
+                "beginner_explanation": (
+                    f"在华为设备中，`undo` 相当于“撤销/取消”。这条命令用于撤销 `{inner}` 的配置"
+                    f"（原命令含义：{inner_exp['summary']}）。"
+                ),
+                "why_needed": "清除错误配置或关闭默认开启的功能。",
+            }
 
     # --- 8. 兜底通用说明 ---
     return {
@@ -1121,7 +1145,7 @@ def explain_command_sequence(
         actual_prompt_before = (st.get("prompt_before") or "") if st else ""
         view_before = actual_prompt_before if actual_prompt_before else view_stack[-1]
 
-        rule = _explain_single_rule(line, view_stack[-1])
+        rule = _explain_single_rule(line, view_before)
 
         # Only advance logical view stack if command succeeded; prefer actual recorded prompt when available
         if not has_error:

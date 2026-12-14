@@ -355,3 +355,30 @@ def test_open_topology_winerror_740_uac_handling(tmp_path: Path) -> None:
                 assert info["launched"] is True
                 assert info["elevated_via_uac"] is True
                 mock_se.assert_called_once()
+
+
+def test_post_wm_command_uipi_error5_triggers_uac_when_allowed() -> None:
+    if os.name != "nt":
+        pytest.skip("Windows-only UIPI/UAC test")
+
+    import win32api
+    from ensp_mcp import device_lifecycle as lc
+
+    fake_wins = [{"hwnd": 55555, "pid": 4321, "title": "eNSP - exam", "class": "Afx:123"}]
+    err_5 = OSError("Access is denied")
+    err_5.winerror = 5  # type: ignore[attr-defined]
+
+    with (
+        patch.object(lc, "find_ensp_windows", return_value=(fake_wins, [])),
+        patch.object(win32api, "PostMessage", side_effect=err_5),
+    ):
+        with pytest.raises(PermissionError, match="allow_uac_prompt=True"):
+            lc.post_ensp_wm_command(lc.CMD_START_ALL_DEVICES, hwnd=55555, allow_uac_prompt=False)
+
+        with patch.object(lc, "_post_wm_command_via_uac") as mock_uac:
+            res = lc.post_ensp_wm_command(lc.CMD_START_ALL_DEVICES, hwnd=55555, allow_uac_prompt=True)
+            assert res["sent"] is True
+            assert res["method"] == "WM_COMMAND_UAC"
+            assert res["elevated_via_uac"] is True
+            mock_uac.assert_called_once_with(55555, lc.CMD_START_ALL_DEVICES)
+

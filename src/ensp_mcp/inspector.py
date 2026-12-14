@@ -43,11 +43,11 @@ def _is_ipv6_address(ip_str: str) -> bool:
 
 
 def _split_status_flag(raw_status: str) -> tuple[str, str]:
-    """Split Huawei status like `up(s)` -> `('up', 's')`, `*down` -> `('down', '*')`."""
+    """Split Huawei status like `up(s)` -> `('up', 's')`, `*down` -> `('down', '*')`, `^down` -> `('down', '^')`."""
     s = raw_status.strip()
     flag = ""
-    if s.startswith("*"):
-        flag = "*"
+    if s and s[0] in ("*", "^", "!", "#"):
+        flag = s[0]
         s = s[1:]
     m = re.match(r"^([A-Za-z]+)\(([^)]+)\)$", s)
     if m:
@@ -81,6 +81,9 @@ def parse_ip_interface_brief(output: str) -> list[dict[str, Any]]:
             continue
         phys_base, phys_flag = _split_status_flag(physical)
         proto_base, proto_flag = _split_status_flag(protocol)
+        # Reject trailing summary/footer lines (e.g. "The number of interface that is UP...")
+        if phys_base not in ("up", "down") or proto_base not in ("up", "down"):
+            continue
         interfaces.append(
             {
                 "interface": iface,
@@ -311,7 +314,7 @@ def extract_config_section(config_text: str, section: str) -> str:
         return config_text
 
     needle = section.strip().lower()
-    blocks = re.split(r"\n#\n", config_text.replace("\r\n", "\n"))
+    blocks = re.split(r"(?:^|\n)[ \t]*#[ \t]*(?:\n|$)", config_text.replace("\r\n", "\n"))
     matched: list[str] = []
     for block in blocks:
         lines = [ln for ln in block.splitlines() if ln.strip() and ln.strip() != "#"]
@@ -379,8 +382,12 @@ async def inspect_device(
         "checks": {},
     }
 
+    seen_checks: set[str] = set()
     for check in selected:
         key = check.strip().lower()
+        if key in seen_checks:
+            continue
+        seen_checks.add(key)
         cmd = INSPECTION_COMMANDS.get(key)
         if not cmd:
             report["checks"][key] = {
@@ -576,7 +583,7 @@ async def diagnose_connectivity(
         down_ifaces = [
             i["interface"]
             for i in parsed_ifaces
-            if i["ip_address"] != "unassigned" and not i["up"]
+            if i["ip_address"].lower() not in ("unassigned", "--") and not i["up"]
         ]
         if down_ifaces:
             findings.append(f"Configured interfaces currently down: {', '.join(down_ifaces)}")
@@ -588,7 +595,7 @@ async def diagnose_connectivity(
         if non_full_ospf:
             findings.append(f"OSPF peers not in Full state: {non_full_ospf}")
 
-    return {
+    result: dict[str, Any] = {
         "source_device": device_label,
         "sysname": session.sysname,
         "target_ip": dst,
@@ -601,3 +608,6 @@ async def diagnose_connectivity(
         "interfaces": parsed_ifaces,
         "ospf_peers": parsed_ospf,
     }
+    if is_v6:
+        result["raw_ipv6_route"] = parsed_route.get("raw_ipv6_route", "")
+    return result

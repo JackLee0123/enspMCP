@@ -1,4 +1,4 @@
-"""Huawei eNSP Model Context Protocol (MCP) Server (stdio transport).
+"""Huawei eNSP Model Context Protocol (MCP) Server (stdio / streamable-http / sse).
 
 Exposes 29 tools, 5 resources, and 4 prompts across five core modules:
 1. Environment, Discovery & Device Startup (`ensp_status`, `ensp_scan_devices`,
@@ -16,17 +16,21 @@ Exposes 29 tools, 5 resources, and 4 prompts across five core modules:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
+import os
 import re
-import uuid
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
 from mcp.server.mcpserver import MCPServer
+
+from ensp_mcp import __version__
 
 from ensp_mcp.device_lifecycle import (
     CMD_START_ALL_DEVICES,
@@ -74,6 +78,8 @@ from ensp_mcp.topo_manager import (
     DEVICE_TEMPLATES,
     TopologyInfo,
     TopologyRegistry,
+    _atomic_write_bytes,
+    _decode_chinese_text,
     create_topo_file,
     extract_paper_file,
     modify_topo_file,
@@ -110,13 +116,6 @@ def _on_vrp_command_executed(event: dict[str, Any]) -> None:
 
 def _persist_active_topo() -> None:
     state_store.save_active_topo(registry.active.path if registry.active else None)
-
-
-def _persist_state() -> None:
-    state_store.save_state(
-        active_topo_path=registry.active.path if registry.active else None,
-        port_aliases=registry.list_aliases(),
-    )
 
 
 def init_persistent_state(store: StateStore | None = None) -> None:
@@ -160,7 +159,7 @@ async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
 mcp = MCPServer(
     name="ensp-mcp",
     title="Huawei eNSP MCP Server",
-    version="0.1.0",
+    version=__version__,
     instructions=(
         "Huawei eNSP automation MCP server supporting the full 4-step closed loop: "
         "(1) Draw & analyze topology (`ensp_create_topology` / `ensp_modify_topology` / `ensp_load_topology` / `ensp_analyze_topology`), "
@@ -402,12 +401,13 @@ async def ensp_manage_aliases(
 async def ensp_open_topology(
     topo_path: str,
     load_into_registry: bool = True,
-    allow_uac_prompt: bool = False,
+    allow_uac_prompt: bool = True,
 ) -> dict[str, Any]:
     """Open a `.topo` file in the local Huawei eNSP client (`eNSP_Client.exe`).
 
-    Set `allow_uac_prompt=True` on Windows to trigger a standard UAC consent prompt when `eNSP_Client.exe`
-    requires Administrator elevation (`WinError 740`).
+    By default (`allow_uac_prompt=True`), automatically triggers a standard Windows UAC prompt
+    when `eNSP_Client.exe` requires Administrator elevation (`WinError 740`). Set `allow_uac_prompt=False`
+    for headless/non-interactive calls.
     """
     launch_info = open_topology_in_ensp(topo_path, allow_uac_prompt=allow_uac_prompt)
     topo_summary = None
@@ -450,7 +450,7 @@ async def ensp_start_devices(
     host: str = "127.0.0.1",
     hwnd: int | None = None,
     auto_retry_hotkey: bool = True,
-    allow_uac_prompt: bool = False,
+    allow_uac_prompt: bool = True,
     username: str | None = None,
     password: str | None = None,
 ) -> dict[str, Any]:
@@ -501,12 +501,15 @@ async def ensp_start_devices(
         p["pid"] for p in await async_list_ensp_processes() if sim_proc_re.search(p["name"])
     }
 
-    # 3. Post official MFC WM_COMMAND 32801 to the exact target HWND
-    trigger_info = post_ensp_wm_command(CMD_START_ALL_DEVICES, hwnd=target_hwnd)
+    # 3. Post official MFC WM_COMMAND 32801 to the exact target HWND (auto-prompt UAC if UIPI blocks)
+    trigger_info = post_ensp_wm_command(
+        CMD_START_ALL_DEVICES, hwnd=target_hwnd, allow_uac_prompt=allow_uac_prompt
+    )
     triggers = [trigger_info]
 
     # 4. Probe discrete target endpoints / newly spawned simulator processes before optional hotkey fallback
-    if auto_retry_hotkey and targets:
+    # (Skip non-elevated hotkey fallback if WM_COMMAND already required UAC elevation due to UIPI.)
+    if auto_retry_hotkey and targets and not trigger_info.get("elevated_via_uac"):
         probe_deadline = asyncio.get_running_loop().time() + 6.0
         saw_activity = False
         while asyncio.get_running_loop().time() < probe_deadline:
@@ -517,7 +520,7 @@ async def ensp_start_devices(
             if new_sim_pids:
                 saw_activity = True
                 break
-            open_eps = await probe_discrete_ports(targets, timeout=0.25)
+            open_eps = await probe_discrete_ports(targets, timeout=0.25, session_pool=session_pool)
             if open_eps:
                 saw_activity = True
                 break
@@ -582,6 +585,7 @@ async def ensp_stop_devices(
     devices: list[str] | None = None,
     ports: list[int] | None = None,
     host: str = "127.0.0.1",
+    allow_uac_prompt: bool = True,
 ) -> dict[str, Any]:
     """Stop all running devices in the exact target Huawei eNSP window (`WM_COMMAND 32802`).
 
@@ -640,7 +644,9 @@ async def ensp_stop_devices(
             "error": "Target eNSP window showed a modal dialog right before stop command. Resolve it first.",
         }
 
-    trigger = post_ensp_wm_command(CMD_STOP_ALL_DEVICES, hwnd=target_win["hwnd"])
+    trigger = post_ensp_wm_command(
+        CMD_STOP_ALL_DEVICES, hwnd=target_win["hwnd"], allow_uac_prompt=allow_uac_prompt
+    )
 
     stop_report = None
     if wait_stopped and targets:
@@ -851,7 +857,7 @@ async def ensp_write_startup_config(
     if not target_path:
         raise ValueError("Provide `topo_path` or load a topology first with `ensp_load_topology`.")
     res = write_vrpcfg(target_path, device, config_content)
-    if registry.active and Path(registry.active.path) == Path(target_path).resolve():
+    if registry.active and Path(registry.active.path) == Path(target_path).expanduser().resolve():
         registry.load(target_path)
     return res
 
@@ -1135,6 +1141,8 @@ async def ensp_ping_test(
     """Run single or batch VRP `ping` tests with strict IP validation and per-device error isolation."""
     if not targets:
         raise ValueError("`targets` list cannot be empty.")
+    if timeout <= 0:
+        raise ValueError(f"timeout must be > 0 (got {timeout}).")
     validated_targets = [validate_ip_address(t, "targets") for t in targets]
     validated_source = validate_ip_address(source_ip, "source_ip") if source_ip else None
 
@@ -1142,7 +1150,11 @@ async def ensp_ping_test(
         raise ValueError("`devices` list is empty. Omit `devices` to ping from all active CLI devices.")
 
     source_specs: list[tuple[str | None, int | None, str]] = []
-    if port is not None:
+    if port is not None and devices:
+        if len(devices) > 1:
+            raise ValueError("Cannot combine multiple `devices` with a single `port`.")
+        source_specs.append((devices[0], port, host))
+    elif port is not None:
         source_specs.append((None, port, host))
     elif devices:
         source_specs.extend((d, None, host) for d in devices)
@@ -1214,11 +1226,10 @@ async def ensp_backup_configs(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Atomically backup `display current-configuration` with collision-free filenames and error verification."""
+    targets = _collect_targets_strict(devices=devices, ports=ports, host=host)
     out_path = Path(output_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-
-    targets = _collect_targets_strict(devices=devices, ports=ports, host=host)
 
     # Pre-allocate collision-free unique file paths per endpoint (never clobbering existing backups unless overwrite=True)
     reserved_paths: dict[tuple[str, int], Path] = {}
@@ -1264,14 +1275,7 @@ async def ensp_backup_configs(
                     "error": err_msg,
                 }
             payload = (res.output + "\n").encode("utf-8")
-            tmp_file = fpath.parent / f".{fpath.name}.{uuid.uuid4().hex}.tmp"
-            try:
-                tmp_file.write_bytes(payload)
-                tmp_file.replace(fpath)
-            except Exception:
-                if tmp_file.exists():
-                    tmp_file.unlink()
-                raise
+            _atomic_write_bytes(fpath, payload)
             return {
                 "target": label,
                 "host": h,
@@ -1293,6 +1297,31 @@ async def ensp_backup_configs(
         "failed": sum(1 for r in results if not r.get("success")),
         "backups": results,
     }
+
+
+async def _fetch_live_running_config(
+    device: str | None = None,
+    port: int | None = None,
+    host: str = "127.0.0.1",
+    topo_override: TopologyInfo | None = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Fetch `display current-configuration` from a live device and return `(output, label, endpoint_meta)`."""
+    sess, label = await _resolve_session(
+        device=device, port=port, host=host, topo_override=topo_override
+    )
+    live = await sess.execute(
+        "display current-configuration", timeout=30.0, mode="exec", device_label=label
+    )
+    if not live.completed or live.has_error:
+        raise RuntimeError(
+            f"Failed to retrieve live config from {label} ({sess.host}:{sess.port}): "
+            f"{'; '.join(live.error_lines) or 'timeout'}"
+        )
+    return (
+        live.output,
+        f"running:{sess.sysname or label}",
+        {"host": sess.host, "port": sess.port},
+    )
 
 
 @mcp.tool()
@@ -1324,46 +1353,25 @@ async def ensp_diff_configs(
         label_a = f"vrpcfg.zip:{device}"
 
         # Resolve the live device from the SAME topology context!
-        sess, label = await _resolve_session(
+        text_b, label_b, endpoint_meta = await _fetch_live_running_config(
             device=device, port=port, host=host, topo_override=explicit_topo
         )
-        live = await sess.execute(
-            "display current-configuration", timeout=30.0, mode="exec", device_label=label
-        )
-        if not live.completed or live.has_error:
-            raise RuntimeError(
-                f"Failed to retrieve live config from {label} ({sess.host}:{sess.port}): "
-                f"{'; '.join(live.error_lines) or 'timeout'}"
-            )
-        text_b = live.output
-        label_b = f"running:{sess.sysname or label}"
-        endpoint_meta = {"host": sess.host, "port": sess.port, "topology": target_topo_path}
+        endpoint_meta["topology"] = target_topo_path
     elif baseline_path and compare_path:
         pa = Path(baseline_path).expanduser().resolve()
         pb = Path(compare_path).expanduser().resolve()
-        text_a = pa.read_text(encoding="utf-8", errors="replace")
-        text_b = pb.read_text(encoding="utf-8", errors="replace")
+        text_a = _decode_chinese_text(pa.read_bytes())
+        text_b = _decode_chinese_text(pb.read_bytes())
         label_a = pa.name
         label_b = pb.name
     elif baseline_path and (device or port is not None):
         pa = Path(baseline_path).expanduser().resolve()
-        text_a = pa.read_text(encoding="utf-8", errors="replace")
+        text_a = _decode_chinese_text(pa.read_bytes())
         label_a = pa.name
         explicit_topo = parse_topo_file(topo_path) if topo_path else None
-        sess, label = await _resolve_session(
+        text_b, label_b, endpoint_meta = await _fetch_live_running_config(
             device=device, port=port, host=host, topo_override=explicit_topo
         )
-        live = await sess.execute(
-            "display current-configuration", timeout=30.0, mode="exec", device_label=label
-        )
-        if not live.completed or live.has_error:
-            raise RuntimeError(
-                f"Failed to retrieve live config from {label} ({sess.host}:{sess.port}): "
-                f"{'; '.join(live.error_lines) or 'timeout'}"
-            )
-        text_b = live.output
-        label_b = f"running:{sess.sysname or label}"
-        endpoint_meta = {"host": sess.host, "port": sess.port}
     else:
         raise ValueError(
             "Provide either (`baseline_path` + `compare_path`), "
@@ -1663,9 +1671,107 @@ def ensp_network_audit(backup_dir: str = "./backups") -> str:
     )
 
 
-def main() -> None:
-    """Run the enspMCP server over stdio transport."""
-    mcp.run(transport="stdio")
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for `ensp-mcp` (defaults to stdio; supports local HTTP/SSE admin mode)."""
+    default_transport = os.environ.get("ENSP_MCP_TRANSPORT", "stdio").strip().lower() or "stdio"
+    default_host = os.environ.get("ENSP_MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    default_port_raw = os.environ.get("ENSP_MCP_PORT", "8765").strip() or "8765"
+    try:
+        default_port = int(default_port_raw)
+    except ValueError:
+        default_port = 8765
+
+    parser = argparse.ArgumentParser(
+        prog="ensp-mcp",
+        description="Huawei eNSP Model Context Protocol (MCP) Server.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http", "sse"),
+        default=default_transport if default_transport in ("stdio", "streamable-http", "sse") else "stdio",
+        help="MCP transport protocol (default: stdio; use streamable-http or sse for elevated background mode).",
+    )
+    parser.add_argument(
+        "--host",
+        default=default_host,
+        help="Bind host for HTTP/SSE transport (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=default_port,
+        help="Bind port for HTTP/SSE transport (default: 8765).",
+    )
+    parser.add_argument(
+        "--path",
+        default="",
+        help="Custom HTTP endpoint path (defaults to /mcp for streamable-http, /sse for sse).",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding HTTP/SSE transport to non-loopback addresses (unsafe on untrusted networks).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.transport != "stdio":
+        if not (1 <= args.port <= 65535):
+            raise ValueError(f"Invalid --port {args.port}: must be in 1..65535.")
+        host_clean = args.host.strip()
+        if not host_clean:
+            raise ValueError("--host cannot be empty.")
+        args.host = host_clean
+        if not args.allow_remote and host_clean.lower() not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Refusing to bind HTTP/SSE server to non-loopback host '{host_clean}' without --allow-remote. "
+                "Use --host 127.0.0.1 for safe local access."
+            )
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the enspMCP server over stdio (default), streamable-http, or sse transport."""
+    args = parse_cli_args(argv)
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+
+    elevated = is_process_elevated()
+    home = find_ensp_home()
+    default_path = "/sse" if args.transport == "sse" else "/mcp"
+    endpoint_path = args.path.strip() or default_path
+    if not endpoint_path.startswith("/"):
+        endpoint_path = "/" + endpoint_path
+    host_display = f"[{args.host}]" if (":" in args.host and not args.host.startswith("[")) else args.host
+    url = f"http://{host_display}:{args.port}{endpoint_path}"
+
+    print(f"[ensp-mcp] Transport : {args.transport}", file=sys.stderr)
+    print(f"[ensp-mcp] Endpoint  : {url}", file=sys.stderr)
+    print(
+        f"[ensp-mcp] Elevated  : {elevated} "
+        + ("(OK - can launch eNSP & start/stop devices)" if elevated else "(NOT admin - GUI start/stop may be blocked)"),
+        file=sys.stderr,
+    )
+    print(f"[ensp-mcp] eNSP Home : {home or 'Not detected'}", file=sys.stderr)
+
+    if args.transport == "streamable-http":
+        mcp.run(
+            transport="streamable-http",
+            host=args.host,
+            port=args.port,
+            streamable_http_path=endpoint_path,
+        )
+        return
+
+    mcp.run(
+        transport="sse",
+        host=args.host,
+        port=args.port,
+        sse_path=endpoint_path,
+    )
 
 
 if __name__ == "__main__":

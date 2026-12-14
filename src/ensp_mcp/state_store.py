@@ -67,11 +67,12 @@ class StateStore:
         self.last_error: str | None = None
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, enable_wal: bool = False) -> sqlite3.Connection:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            if enable_wal:
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.row_factory = sqlite3.Row
         except Exception:
@@ -93,7 +94,7 @@ class StateStore:
         quarantined = False
         for attempt in range(3):
             try:
-                with closing(self._connect()) as conn:
+                with closing(self._connect(enable_wal=True)) as conn:
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS kv_state (
@@ -339,8 +340,8 @@ class StateStore:
                 conn.execute(
                     """
                     DELETE FROM command_history
-                    WHERE id NOT IN (
-                        SELECT id FROM command_history ORDER BY id DESC LIMIT ?
+                    WHERE id <= (
+                        SELECT id FROM command_history ORDER BY id DESC LIMIT 1 OFFSET ?
                     )
                     """,
                     (MAX_HISTORY_ROWS,),
@@ -355,7 +356,11 @@ class StateStore:
         try:
             with closing(self._connect()) as conn:
                 rows = conn.execute(
-                    "SELECT * FROM command_history ORDER BY id ASC LIMIT ?",
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM command_history ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
                     (MAX_HISTORY_ROWS,),
                 ).fetchall()
             out: list[dict[str, Any]] = []

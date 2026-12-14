@@ -121,7 +121,7 @@ async def test_ensp_start_and_stop_tools_with_mocked_win32(tmp_path: Path) -> No
         devices=[{"name": "R1", "model": "AR1220", "com_port": p1}],
     )
 
-    def _fake_post_cmd(cmd_id: int, hwnd: int | None = None):
+    def _fake_post_cmd(cmd_id: int, hwnd: int | None = None, allow_uac_prompt: bool = False):
         if cmd_id == CMD_START_ALL_DEVICES:
             booter.schedule_start()
         elif cmd_id == CMD_STOP_ALL_DEVICES:

@@ -49,10 +49,10 @@ NON_PROMPT_ANGLE_RE = re.compile(
 SUBVIEW_SUFFIX_RE = re.compile(
     r"^(?:GigabitEthernet|Ethernet|XGigabitEthernet|10GE|40GE|100GE|Serial|LoopBack|Vlanif|"
     r"Eth-Trunk|Ip-Trunk|Null|Tunnel|Cellular|Dialer|Virtual-Template|MEth|GE|Eth|"
-    r"ospf|bgp|rip|isis|vlan|acl|aaa|ui-|ip-pool|zone|policy|wlan|ap-|vrrp|diagnose|"
+    r"ospf|bgp|rip|isis|vlan|acl|aaa|ui-|ip-pool|pool|port-group|zone|policy|wlan|ap-|vrrp|diagnose|"
     r"l2vpn|mpls|bfd|nat|ike|ipsec|route-policy|traffic|qos|stp|mst-region|igmp|pim|"
     r"dhcp|radius|hwtacacs|pki|ssh|snmp|security-policy|cpu-defend|nqa|efm|cfm|e-trunk|"
-    r"multicast|dns|ntp|netstream|info-center|l2-topology)(?:[-/\d.].*|$)",
+    r"multicast|dns|ntp|netstream|info-center|l2-topology|vsi|bridge-domain|evpn)(?:[-/\d.].*|$)",
     re.IGNORECASE,
 )
 
@@ -246,8 +246,12 @@ def clean_vrp_output(raw: str, command: str = "", prompt: str = "") -> str:
         lines.pop(0)
     if cmd_stripped and lines:
         first = lines[0].strip()
-        if first == cmd_stripped or first.endswith(cmd_stripped):
+        if first == cmd_stripped:
             lines.pop(0)
+        elif first.endswith(cmd_stripped):
+            prefix = first[: -len(cmd_stripped)].rstrip()
+            if prefix and detect_prompt(prefix)[1] != "unknown":
+                lines.pop(0)
 
     while lines and not lines[-1].strip():
         lines.pop()
@@ -442,9 +446,16 @@ class VRPTelnetSession:
                     if len(rem) <= MAX_IAC_BUF:
                         self._iac_buf.extend(rem)
                     else:
-                        # Overlong SB: enter persistent discard mode until IAC SE arrives
+                        # Overlong SB: enter persistent discard mode until IAC SE arrives.
+                        # Only carry a trailing IAC if an odd number of IAC bytes terminate the chunk
+                        # (even count means escaped IAC IAC data, not a pending IAC SE prefix).
                         self._in_sb_discard = True
-                        if rem[-1] == IAC:
+                        trailing_iacs = 0
+                        k = len(rem) - 1
+                        while k >= 0 and rem[k] == IAC:
+                            trailing_iacs += 1
+                            k -= 1
+                        if trailing_iacs % 2 == 1:
                             self._iac_buf.append(IAC)
                     break
                 i = end_idx
@@ -504,12 +515,52 @@ class VRPTelnetSession:
         buf = ""
         sent_user = False
         sent_pass = False
-        for attempt in range(5):
-            try:
-                chunk = await self._read_chunk(timeout=0.4 if attempt == 0 else 1.2)
-                buf += chunk
-            except asyncio.TimeoutError:
-                pass
+        try:
+            for attempt in range(5):
+                try:
+                    chunk = await self._read_chunk(timeout=0.4 if attempt == 0 else 1.2)
+                    buf += chunk
+                except asyncio.TimeoutError:
+                    pass
+
+                prompt, view = detect_prompt(buf)
+                if prompt:
+                    self._update_prompt_state(prompt, view)
+                    self._state = "connected"
+                    return
+
+                tail = ANSI_ESCAPE_RE.sub("", buf[-240:])
+                if MORE_RE.search(tail):
+                    # Console was left paused in pagination from an earlier interrupted session
+                    await self._send_raw(b"q")
+                    buf = ""
+                    continue
+                if USERNAME_RE.search(tail):
+                    if self.username is None or sent_user:
+                        self._state = "auth_required"
+                        raise VRPTelnetError(
+                            f"Device {self.host}:{self.port} requires Username login credentials."
+                        )
+                    await self._send_raw((self.username + self.line_ending).encode("utf-8"))
+                    sent_user = True
+                    buf = ""
+                    continue
+                if PASSWORD_RE.search(tail):
+                    if self.password is None or sent_pass:
+                        self._state = "auth_required"
+                        raise VRPTelnetError(
+                            f"Device {self.host}:{self.port} requires Password login credentials."
+                        )
+                    await self._send_raw((self.password + self.line_ending).encode("utf-8"))
+                    sent_pass = True
+                    buf = ""
+                    continue
+                if CONFIRM_RE.search(tail):
+                    await self._send_raw(("N" + self.line_ending).encode("utf-8"))
+                    buf = ""
+                    continue
+                if PRESS_ENTER_RE.search(tail) or attempt < 4:
+                    await self._send_raw(self.line_ending.encode("utf-8"))
 
             prompt, view = detect_prompt(buf)
             if prompt:
@@ -517,52 +568,21 @@ class VRPTelnetSession:
                 self._state = "connected"
                 return
 
-            tail = ANSI_ESCAPE_RE.sub("", buf[-240:])
-            if MORE_RE.search(tail):
-                # Console was left paused in pagination from an earlier interrupted session
-                await self._send_raw(b"q")
-                buf = ""
-                continue
-            if USERNAME_RE.search(tail):
-                if self.username is None or sent_user:
-                    self._state = "auth_required"
-                    await self._close_unlocked()
-                    raise VRPTelnetError(
-                        f"Device {self.host}:{self.port} requires Username login credentials."
-                    )
-                await self._send_raw((self.username + self.line_ending).encode("utf-8"))
-                sent_user = True
-                buf = ""
-                continue
-            if PASSWORD_RE.search(tail):
-                if self.password is None or sent_pass:
-                    self._state = "auth_required"
-                    await self._close_unlocked()
-                    raise VRPTelnetError(
-                        f"Device {self.host}:{self.port} requires Password login credentials."
-                    )
-                await self._send_raw((self.password + self.line_ending).encode("utf-8"))
-                sent_pass = True
-                buf = ""
-                continue
-            if CONFIRM_RE.search(tail):
-                await self._send_raw(("N" + self.line_ending).encode("utf-8"))
-                buf = ""
-                continue
-            if PRESS_ENTER_RE.search(tail) or attempt < 4:
-                await self._send_raw(self.line_ending.encode("utf-8"))
+            self._state = "desynced"
+            raise VRPTelnetError(
+                f"Connected to {self.host}:{self.port}, but no Huawei VRP prompt appeared during handshake."
+            )
+        except Exception:
+            await self._close_unlocked()
+            raise
 
-        prompt, view = detect_prompt(buf)
-        if prompt:
-            self._update_prompt_state(prompt, view)
-            self._state = "connected"
-            return
-
-        self._state = "desynced"
-        await self._close_unlocked()
-        raise VRPTelnetError(
-            f"Connected to {self.host}:{self.port}, but no Huawei VRP prompt appeared during handshake."
-        )
+    def _reset_protocol_state(self) -> None:
+        """Reset Telnet IAC negotiation and incremental decoder state for a fresh TCP stream."""
+        self._iac_buf.clear()
+        self._in_sb_discard = False
+        self._remote_will.clear()
+        self._local_will.clear()
+        self._decoder.reset()
 
     async def close(self) -> None:
         """Close the Telnet session and clear all cached console state."""
@@ -573,11 +593,7 @@ class VRPTelnetSession:
         writer = self._writer
         self._reader = None
         self._writer = None
-        self._iac_buf.clear()
-        self._in_sb_discard = False
-        self._remote_will.clear()
-        self._local_will.clear()
-        self._decoder.reset()
+        self._reset_protocol_state()
         self._last_prompt = ""
         self._last_view = "unknown"
         self._known_sysname = ""
@@ -770,6 +786,8 @@ class VRPTelnetSession:
         device_label: str = "",
     ) -> CommandExecutionResult:
         cleaned_cmd = command.rstrip("\r\n")
+        if timeout <= 0:
+            raise ValueError(f"Command timeout must be > 0 (got {timeout}).")
         if "\r" in cleaned_cmd or "\n" in cleaned_cmd:
             raise ValueError(
                 "Single CLI command must not contain embedded newline characters; pass a list of commands instead."
@@ -778,19 +796,27 @@ class VRPTelnetSession:
         if not self.is_connected or self._state != "connected":
             await self._connect_unlocked()
 
-        start = time.monotonic()
-        self._last_used_at = time.time()
-        prompt_before = self._last_prompt
-
+        # Drain any unsolicited stale bytes; if peer already closed TCP, reconnect cleanly first.
         while self._reader and getattr(self._reader, "_buffer", None):
             try:
                 await self._read_chunk(timeout=0.05)
             except asyncio.TimeoutError:
                 break
+            except (VRPTelnetError, ConnectionError, OSError):
+                await self._connect_unlocked()
+                break
+        if not self.is_connected:
+            await self._connect_unlocked()
 
-        m_rename = re.match(r"^\s*sysname\s+(\S+)\s*$", cleaned_cmd, re.IGNORECASE)
+        start = time.monotonic()
+        self._last_used_at = time.time()
+        prompt_before = self._last_prompt
+
+        m_rename = re.match(r"^\s*sysn(?:a|am|ame)?\s+(\S+)\s*$", cleaned_cmd, re.IGNORECASE)
+        is_undo_sysname = bool(re.match(r"^\s*undo\s+sysn(?:a|am|ame)?\b", cleaned_cmd, re.IGNORECASE))
+        expected_name = "" if is_undo_sysname else self._known_sysname
         allowed_names: set[str] | None = None
-        if self._known_sysname:
+        if not is_undo_sysname and self._known_sysname:
             allowed_names = {self._known_sysname}
             if m_rename:
                 allowed_names.add(m_rename.group(1).strip())
@@ -801,7 +827,7 @@ class VRPTelnetSession:
                 timeout=timeout,
                 auto_confirm=auto_confirm,
                 handle_more=True,
-                expected_sysname=self._known_sysname,
+                expected_sysname=expected_name,
                 allowed_sysnames=allowed_names,
             )
         except asyncio.CancelledError:
@@ -881,6 +907,8 @@ class VRPTelnetSession:
         else:
             if m_rename and not errors:
                 self._known_sysname = m_rename.group(1).strip()
+            elif is_undo_sysname and not errors:
+                self._known_sysname = extract_sysname(prompt)
             res = CommandExecutionResult(
                 command=cleaned_cmd,
                 output=cleaned,
@@ -963,15 +991,12 @@ class VRPTelnetSession:
             elif self._last_view == "system" and is_subview_prompt(
                 self._last_prompt, known_sysname=self._known_sysname
             ):
-                res_ret = await self._execute_unlocked(
-                    "return",
+                await self._ensure_view_unlocked(
+                    "user",
                     timeout=timeout,
-                    mode="config",
                     record_audit=record_audit,
                     device_label=device_label,
                 )
-                if not res_ret.completed or self._last_view != "user":
-                    raise VRPTelnetError("Failed to exit sub-view before entering system-view.")
                 res_sys = await self._execute_unlocked(
                     "system-view",
                     timeout=timeout,
@@ -1003,6 +1028,8 @@ class VRPTelnetSession:
         auto_recover_system_view: bool = True,
     ) -> ConfigPushResult:
         """Enter system-view, execute configuration lines sequentially, and save only if verified."""
+        if command_timeout <= 0:
+            raise ValueError(f"command_timeout must be > 0 (got {command_timeout}).")
         validated_confirm = validate_auto_confirm(auto_confirm)
         async with self._lock:
             eff_label = target_label or self.device_label or f"{self.host}:{self.port}"
@@ -1022,7 +1049,7 @@ class VRPTelnetSession:
                 cmd = raw_cmd.strip()
                 if not cmd or cmd.startswith("#"):
                     continue
-                if idx == 0 and cmd.lower() in ("system-view", "sys"):
+                if not effective_cmds and cmd.lower() in ("system-view", "sys"):
                     continue
                 effective_cmds.append((idx, cmd))
 
@@ -1144,6 +1171,8 @@ class VRPTelnetSession:
         self, timeout: float = 30.0, device_label: str = ""
     ) -> CommandExecutionResult:
         """Return to user-view (if needed) and execute `save` with post-verification audit."""
+        if timeout <= 0:
+            raise ValueError(f"Save timeout must be > 0 (got {timeout}).")
         async with self._lock:
             eff_label = device_label or self.device_label or f"{self.host}:{self.port}"
             if not self.is_connected or self._state != "connected":

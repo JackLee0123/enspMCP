@@ -160,3 +160,39 @@ async def test_mcp_tools_end_to_end(tmp_path: Path) -> None:
         server.registry.active = None
         await r1.stop()
         await r2.stop()
+
+
+def test_cli_args_and_http_transport_security() -> None:
+    import pytest
+
+    # Defaults to stdio
+    args_default = server.parse_cli_args([])
+    assert args_default.transport == "stdio"
+
+    # Local streamable-http and sse parse cleanly
+    args_http = server.parse_cli_args(["--transport", "streamable-http", "--port", "8765"])
+    assert args_http.transport == "streamable-http"
+    assert args_http.host == "127.0.0.1"
+    assert args_http.port == 8765
+
+    args_sse = server.parse_cli_args(["--transport", "sse", "--host", "localhost", "--port", "9001"])
+    assert args_sse.transport == "sse"
+    assert args_sse.port == 9001
+
+    # Non-loopback host rejected by default unless --allow-remote is passed
+    with pytest.raises(ValueError, match="non-loopback"):
+        server.parse_cli_args(["--transport", "streamable-http", "--host", "0.0.0.0"])
+
+    args_remote = server.parse_cli_args(
+        ["--transport", "streamable-http", "--host", "0.0.0.0", "--allow-remote"]
+    )
+    assert args_remote.host == "0.0.0.0"
+
+    # Invalid port rejected
+    with pytest.raises(ValueError, match="Invalid --port"):
+        server.parse_cli_args(["--transport", "streamable-http", "--port", "70000"])
+
+    # Verify MCPServer ASGI apps build cleanly for both HTTP transports
+    assert server.mcp.streamable_http_app(streamable_http_path="/mcp", host="127.0.0.1") is not None
+    assert server.mcp.sse_app(sse_path="/sse", host="127.0.0.1") is not None
+

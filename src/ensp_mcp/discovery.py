@@ -57,6 +57,7 @@ def list_ensp_processes() -> list[dict[str, Any]]:
             ["tasklist", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             check=False,
         )
